@@ -28,7 +28,8 @@
 |  ├── 5 页 Bento: dash / log / theme / settings / about            |
 |  ├── 独立堆叠通知列 (#toast-stack + pendingOps 每秒计秒)           |
 |  ├── 自适应模块显隐 (effFeatures: comfyui / tts / sleep / backup) |
-|  └── MD3 动态取色 (支持 View Transition 圆形扩散涟漪)              |
+|  ├── MD3 动态取色 (支持 View Transition 圆形扩散涟漪)              |
+|  └── v3 三层 Canvas 动效 (ambient-stage / hero-fx / click-fx)     |
 +-------------------------------------------------------------------+
 ```
 
@@ -41,12 +42,12 @@
 | [global.json](global.json) | 锁定 `.NET 8.0` SDK（配合 `rollForward: latestFeature`） |
 | [config.example.json](config.example.json) | 配置模板与默认端口/模块开关示例 |
 | [src/JingXingPanel.csproj](src/JingXingPanel.csproj) | 项目文件，`EmbeddedResource` 声明内嵌前端 4 个文件 |
-| [src/Config.cs](src/Config.cs) | `AppConfig`、`PortConfig`、`FeatureConfig`、`AutoDetector`（环境嗅探）、`ConfigStore`（配置读写） |
+| [src/Config.cs](src/Config.cs) | `AppConfig`（含 `DshDesktopExe`）、`PortConfig`、`FeatureConfig`、`AutoDetector`（环境嗅探）、`ConfigStore`（配置读写） |
 | [src/Updater.cs](src/Updater.cs) | `Updater`、`UpdateCheckResult`（GitHub Releases 检查、PE/SHA256 校验与 PowerShell 自替换重启） |
-| [src/Program.cs](src/Program.cs) | `Probe`（状态采集与模块自适应判定）、`Actions`（进程启停/HTTP 控制）、`Native`（Win32 P/Invoke）、`MainForm`（窗口/托盘/WebView2 IPC）、`Program`（单实例/CLI：`--demo`、`--sniff-test`、`--check-update-test`） |
-| [src/ui/index.html](src/ui/index.html) | 页面 DOM 骨架；按钮通过 `data-act="<action>"` 绑定后端动作，通过 `#toast-stack` 承载底部通知胶囊 |
-| [src/ui/md3.css](src/ui/md3.css) | Material 3 Expressive 样式表（动态调色 CSS 变量、`#toast-stack` / `.toast-pill`、`.is-loading` 按钮态、`.dot-warn.pulse`） |
-| [src/ui/app.js](src/ui/app.js) | 状态渲染 `render(s)`、堆叠通知与计时器 `pendingOps` / `OP_META`、日志解析 `renderLogs()`、MD3 动态色板与设置页表单逻辑 |
+| [src/Program.cs](src/Program.cs) | `Probe`（状态采集与模块自适应判定）、`Actions`（进程启停/DSH 桌面端控制/HTTP 控制）、`Native`（Win32 P/Invoke）、`MainForm`（窗口/托盘/WebView2 IPC）、`Program`（单实例/CLI：`--demo`、`--sniff-test`、`--check-update-test`） |
+| [src/ui/index.html](src/ui/index.html) | 页面 DOM 骨架；按钮通过 `data-act="<action>"` 绑定后端动作，含三层 Canvas（`#ambient-stage` / `#hero-fx-canvas` / `#click-fx-canvas`）、停止确认窗 `#stop-modal-backdrop` 与 `#toast-stack` |
+| [src/ui/md3.css](src/ui/md3.css) | Material 3 Expressive 样式表（动态调色 CSS 变量、`.m3e-group` 连接按钮组、`.jx-modal`、`.ambient-stage` / `.hero-fx-canvas` / `.click-fx-canvas`、6 主题 Hero 径向底色与 `.toast-pill`） |
+| [src/ui/app.js](src/ui/app.js) | 状态渲染 `render(s)`、v3 主题动效与点击特效引擎 `ambientEngine`、`syncServiceNodeUI()`、堆叠通知 `pendingOps` / `OP_META`、日志解析 `renderLogs()` 与设置页表单逻辑 |
 
 ---
 
@@ -114,6 +115,20 @@
 - **运行时直接改**：修改 `config.json` 的 `appName` 与 `companionName`，或在「外观」页切换色板/自定义主题色。
 - **改默认源码**：改 `src/Config.cs` 默认值与 `src/ui/index.html` 文案；Win32 无边框拖拽区和 12 瓣花瓣波形都在 `src/ui/app.js` 顶部参数区。
 
+### 配方 E：自定义 / 新增主题氛围动效与点击特效（v3 Canvas 引擎）
+v3 引擎使用三层轻量化 `<canvas>`（全在 `src/ui/app.js` 的 `ambientEngine` IIFE 与 `src/ui/md3.css` 管理）：
+- `#ambient-stage`（`.workspace` 内 `z-index: 0`）：全工作区氛围背景
+- `#hero-fx-canvas`（`#hero-card` 内 `z-index: 1`）：Hero 卡片前景层
+- `#click-fx-canvas`（`position: fixed; z-index: 200; pointer-events: none`）：全屏顶层点击特效层
+
+**扩展与修改位置：**
+1. **色卡 → 场景映射**：修改 `AMBIENT_PRESET_SCENE`、`AMBIENT_SCENE_META` 与 `resolveAmbientScene(choice, hex)`（自定义色与系统色按 HSL 色相分段自动匹配场景）；若新增场景，同步在 `src/ui/md3.css` 添加 `body:not(.ambient-off)[data-ambient-scene="<name>"] .card.hero` 的径向背景。
+2. **手调双套色板**：在 `SCENES.<name>` 定义锚点色相 `anchor` 及 `dark` / `light` 两套五色 HSL（`a/b/c/s/w`）。当用户选自定义色时，`buildPalette()` 会按色相差在 `±26°` 内整体旋转，保证配色和谐不发灰。
+3. **离屏精灵贴图池**：发光粒子与形状统一通过 `sprite(kind, rgb, rgb2)` 离屏缓存生成（现有 `core`、`glow`、`haze`、`bokeh`、`strip`、`petal`、`leaf`、`flare`），在 `draw()` 中直接用 `blit()` / `blitE()` / `ctx.drawImage()` 绘制。
+4. **氛围与前景场景**：在 `IMPL.<name>` 实现 `init(hero)` 与 `draw(ctx, st, w, h, f)`（`f` 含 `t/dt/hero/ax/ay/px/py/pin/e/L/A/m`；粒子对象含数值字段 `z` 时会被 `sortByDepth()` 自动按景深排序，`e` 为切主题爆发及 Hero 悬停能量）。
+5. **点击特效**：在 `makeClickBurst(sc, x, y, p, L)` 初始化粒子，在 `drawClickBursts(ctx, w, h, dt)` 按 `b.scene` 分支绘制；由全局 `pointerdown` 与 `#swatch-grid .swatch-card[data-seed]` 的 `click`（延时 `45ms` 等新色板生效后）调用 `ambientEngine.burstAt(x, y)`，点击进行中帧率自动升至 `~60fps`，结束即清屏回落。
+6. **进阶：接入运行 / 休眠状态差异化演出**：当前 `loop()` 通过 `heroRunning` 与 `#hero-card.is-asleep` 调节时间倍率 `tempo`（运行 `1.0` / 停止 `0.68` / 睡觉 `0.45`）。若想做“停机风平浪静 → 启动后掀起波澜”等状态演出，可在 `ambientEngine` 维护平滑过渡系数（例如 `runLevel`，向 `heroRunning ? 1 : 0` 指数平滑收敛）并传入 `frameInfo()` 的 `f` 对象，供各场景 `draw()` 控制浪高、粒子速度或光束亮度。
+
 ---
 
 ## 5. 实战避坑红线（改动前必读）
@@ -133,6 +148,13 @@
    - 公开仓库内绝不能出现真实路径、QQ 号、群号、密钥/Token 或运行态 `config.json` / `cache/` / `dist/`；`config.example.json` 必须保持全脱敏示例值。
 7. **严禁将 `IsNonClientRegionSupportEnabled = true` 与连续 CSS 动画混用**
    - 开启后 WebView2 会在每次动画重绘（高刷屏可达 144Hz）高频触发 Win32 非客户区命中区域重算，导致宿主 C# 进程内核态 CPU 暴涨。无边框标题栏拖拽必须关闭该选项并走 `DragStart` -> `Native.ReleaseCapture()` + `WM_NCLBUTTONDOWN`；常驻环境动效只允许使用 GPU 合成属性（`transform` / `opacity`），禁用 `box-shadow` / `stroke-dashoffset` / `filter: blur()` 动画。
+8. **Canvas 动效性能、明暗混色与零帧门控红线**
+   - 发光粒子必须复用 `sprite()` 离屏缓存，**严禁在 `draw()` 逐帧逐粒子循环内 `createRadialGradient()`**；
+   - 暗色模式可用 `f.A`（`'lighter'`）叠亮光晕，浅色模式必须用 `'source-over'` 防止泛白失真；
+   - 一切 Canvas 渲染必须受 `shouldRun()` 门控：托盘隐藏（`hostHidden`）、页面不可见（`document.hidden`）、关闭「环境生命动效」（`ambientMotion === false`）或开启系统减弱动画（`prefers-reduced-motion: reduce`）时必须调用 `clearAll()` 清屏并停止 `requestAnimationFrame`（做到真 0 帧待机）；
+   - `let hostHidden = false;` 必须声明在 `ambientEngine` 与 `applyMaterialPalette()` 首次调用之前，避免触发 Temporal Dead Zone (`ReferenceError`)。
+9. **更新节点端口标签时禁止覆写 `.node-sub` 整行 `innerHTML`**
+   - `#node-bridge` / `#node-dsh` / `#node-sl` 的 `.node-sub` 内嵌套了状态圆点、状态文本以及 `#dsh-mode-pill`（M3E 切换按钮组）；`updatePortLabels()` 只更新 `#port-bridge-num` / `#port-dsh-num` / `#port-sl-num` 的 `textContent`，切勿覆盖整行 HTML 导致开关或圆点丢失。
 
 ---
 
