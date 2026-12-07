@@ -76,6 +76,1156 @@ let pureBlack = localStorage.getItem('jx-pure-black') === '1';
 let compactMode = localStorage.getItem('jx-compact') === '1';
 let railDefaultOpen = params.get('rail') === '1' || localStorage.getItem('jx-rail-open') === '1';
 let ambientMotion = localStorage.getItem('jx-ambient') !== '0';
+let hostHidden = false;
+
+const AMBIENT_PRESET_SCENE = {
+  '#7c5dff': 'violet',
+  '#3b82f6': 'ocean',
+  '#0ea5a0': 'jade',
+  '#e05375': 'sakura',
+  '#e59824': 'amber',
+  '#3ba55d': 'forest',
+};
+const AMBIENT_SCENE_META = {
+  violet: { label: '星云极光' },
+  ocean:  { label: '深海涌波' },
+  jade:   { label: '翡翠极光帘' },
+  sakura: { label: '樱吹雪' },
+  amber:  { label: '鎏金日曜' },
+  forest: { label: '流萤秘境' },
+};
+
+function resolveAmbientScene(choice, hex) {
+  const key = String(choice || '').trim().toLowerCase();
+  if (AMBIENT_PRESET_SCENE[key]) return AMBIENT_PRESET_SCENE[key];
+  const { r, g, b } = hexToRgb(hex);
+  const { h, s } = rgbToHsl(r, g, b);
+  if (s < 8) return 'violet';
+  if (h >= 325 || h < 20) return 'sakura';
+  if (h < 68) return 'amber';
+  if (h < 155) return 'forest';
+  if (h < 195) return 'jade';
+  if (h < 248) return 'ocean';
+  return 'violet';
+}
+
+/* ==================== Theme Ambient FX Engine v3 ==================== */
+// 2026-12-08 v3：
+//  · 质感：所有发光粒子改用预渲染精灵贴图（不再每帧每粒子 new 渐变），暗色下用 'lighter' 加色混合，光是真的会叠亮
+//  · 层次：每个粒子带景深 z（远小暗慢 / 近大亮快），远的先画，配合指针视差
+//  · 活力：鼠标视差、悬停 Hero 卡片能量上扬、流萤会被指针吸引、日曜镜头光晕跟随指针、切换主题时能量爆发
+//  · 省电：聚焦 ~45fps、失焦 ~20fps；托盘 / 隐藏 / 关闭动效 / 系统减少动画时 0 帧
+const ambientEngine = (() => {
+  const TAU = Math.PI * 2;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const bell = (p) => Math.sin(clamp(p, 0, 1) * Math.PI);
+  const pick = (arr) => arr[(Math.random() * arr.length) | 0];
+
+  // 每个场景一套手调 HSL 色板；自定义/系统色按与锚点色相的偏差整体旋转（±26°），保证配色和谐
+  const SCENES = {
+    violet: { anchor: 256,
+      dark:  { a: [258, 92, 70], b: [292, 86, 70], c: [222, 92, 70], s: [265, 100, 93], w: [250, 70, 97] },
+      light: { a: [258, 70, 56], b: [292, 62, 58], c: [222, 70, 56], s: [262, 78, 52], w: [258, 60, 46] } },
+    ocean: { anchor: 214,
+      dark:  { a: [206, 94, 62], b: [188, 92, 60], c: [228, 88, 66], s: [195, 100, 88], w: [200, 80, 96] },
+      light: { a: [210, 80, 50], b: [192, 78, 44], c: [226, 72, 56], s: [200, 88, 44], w: [210, 70, 40] } },
+    jade: { anchor: 174,
+      dark:  { a: [160, 88, 58], b: [182, 90, 60], c: [282, 68, 68], s: [156, 100, 84], w: [170, 70, 95] },
+      light: { a: [164, 74, 38], b: [184, 72, 40], c: [280, 48, 56], s: [164, 80, 34], w: [170, 60, 32] } },
+    sakura: { anchor: 344,
+      dark:  { a: [340, 92, 80], b: [350, 84, 68], c: [318, 70, 76], s: [345, 100, 92], w: [330, 85, 97] },
+      light: { a: [342, 80, 70], b: [350, 72, 56], c: [320, 56, 64], s: [345, 82, 56], w: [340, 90, 95] } },
+    amber: { anchor: 36,
+      dark:  { a: [40, 98, 62], b: [24, 96, 58], c: [48, 100, 72], s: [46, 100, 86], w: [44, 100, 95] },
+      light: { a: [36, 92, 48], b: [22, 88, 46], c: [44, 96, 50], s: [38, 96, 44], w: [32, 80, 40] } },
+    forest: { anchor: 138,
+      dark:  { a: [92, 88, 62], b: [142, 66, 50], c: [60, 94, 64], s: [78, 100, 84], w: [88, 90, 94] },
+      light: { a: [100, 70, 38], b: [142, 58, 32], c: [56, 80, 40], s: [90, 80, 34], w: [100, 60, 28] } },
+  };
+
+  let stageEl = null, heroEl = null, clickEl = null, stageCtx = null, heroCtx = null, clickCtx = null, heroCard = null, workspaceEl = null;
+  let stageW = 0, stageH = 0, heroW = 0, heroH = 0, clickW = 0, clickH = 0, clickDirty = false;
+  let needsResize = true, rectDirty = true, stageRect = null, heroRect = null;
+  let scene = '', seedHex = '#7c5dff', isLight = false, pal = {};
+  let rafId = 0, lastDraw = 0, time = 0, energy = 0, hoverEnergy = 0;
+  let stageState = null, heroState = null;
+  const clickBursts = [];
+  const MAX_CLICKS = 12;
+  const ptr = { sx: 0.5, sy: 0.5, tsx: 0.5, tsy: 0.5, hx: 0.5, hy: 0.5, thx: 0.5, thy: 0.5, inHero: false, active: false };
+  const sprites = new Map();
+  const rmq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+  /* ---------- 色板 ---------- */
+  function rgbStr(h, s, l) { const { r, g, b } = hexToRgb(hslToHex(h, s, l)); return r + ',' + g + ',' + b; }
+  function buildPalette() {
+    const def = SCENES[scene] || SCENES.violet;
+    const { r, g, b } = hexToRgb(seedHex);
+    const { h } = rgbToHsl(r, g, b);
+    const d = clamp(((h - def.anchor + 540) % 360) - 180, -26, 26);
+    const src = isLight ? def.light : def.dark;
+    const out = {};
+    for (const k of Object.keys(src)) { const [hh, ss, ll] = src[k]; out[k] = rgbStr(hh + d, ss, ll); }
+    return out;
+  }
+
+  /* ---------- 精灵贴图（一次绘制，反复 drawImage） ---------- */
+  function makeCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+  function sprite(kind, rgb, rgb2) {
+    const key = kind + '|' + rgb + '|' + (rgb2 || '');
+    let c = sprites.get(key);
+    if (c) return c;
+    if (sprites.size > 160) sprites.clear();
+    if (kind === 'strip') c = buildStrip(rgb, rgb2);
+    else if (kind === 'petal') c = buildPetal(rgb, rgb2);
+    else if (kind === 'leaf') c = buildLeaf(rgb);
+    else if (kind === 'flare') c = buildFlare(rgb);
+    else {
+      const S = kind === 'haze' ? 128 : 64, hs = S / 2;
+      c = makeCanvas(S, S);
+      const g = c.getContext('2d');
+      const gr = g.createRadialGradient(hs, hs, 0, hs, hs, hs);
+      if (kind === 'core') {
+        gr.addColorStop(0, 'rgba(255,255,255,1)');
+        gr.addColorStop(0.1, `rgba(${rgb},1)`);
+        gr.addColorStop(0.3, `rgba(${rgb},0.34)`);
+        gr.addColorStop(0.62, `rgba(${rgb},0.08)`);
+        gr.addColorStop(1, `rgba(${rgb},0)`);
+      } else if (kind === 'bokeh') {
+        gr.addColorStop(0, `rgba(${rgb},0.30)`);
+        gr.addColorStop(0.72, `rgba(${rgb},0.36)`);
+        gr.addColorStop(0.9, `rgba(${rgb},0.58)`);
+        gr.addColorStop(1, `rgba(${rgb},0)`);
+      } else if (kind === 'haze') {
+        gr.addColorStop(0, `rgba(${rgb},1)`);
+        gr.addColorStop(0.3, `rgba(${rgb},0.5)`);
+        gr.addColorStop(0.62, `rgba(${rgb},0.14)`);
+        gr.addColorStop(1, `rgba(${rgb},0)`);
+      } else {
+        gr.addColorStop(0, `rgba(${rgb},1)`);
+        gr.addColorStop(0.22, `rgba(${rgb},0.6)`);
+        gr.addColorStop(0.55, `rgba(${rgb},0.16)`);
+        gr.addColorStop(1, `rgba(${rgb},0)`);
+      }
+      g.fillStyle = gr;
+      g.fillRect(0, 0, S, S);
+    }
+    sprites.set(key, c);
+    return c;
+  }
+  function buildStrip(edge, tint) {
+    // 竖向极光条：下缘最亮、向上渐隐，顶端带一抹异色（真实极光上缘的紫粉）
+    const c = makeCanvas(4, 256), g = c.getContext('2d');
+    const gr = g.createLinearGradient(0, 0, 0, 256);
+    gr.addColorStop(0, `rgba(${tint},0)`);
+    gr.addColorStop(0.3, `rgba(${tint},0.22)`);
+    gr.addColorStop(0.64, `rgba(${edge},0.45)`);
+    gr.addColorStop(0.91, `rgba(${edge},1)`);
+    gr.addColorStop(1, `rgba(${edge},0)`);
+    g.fillStyle = gr;
+    g.fillRect(0, 0, 4, 256);
+    return c;
+  }
+  function buildPetal(tip, base) {
+    const S = 64, c = makeCanvas(S, S), g = c.getContext('2d');
+    g.translate(S / 2, S / 2);
+    const s = 26;
+    g.beginPath();
+    g.moveTo(0, s);
+    g.bezierCurveTo(-s * 0.95, s * 0.45, -s * 0.9, -s * 0.62, -s * 0.2, -s * 0.92);
+    g.quadraticCurveTo(-s * 0.06, -s * 0.7, 0, -s * 0.64);
+    g.quadraticCurveTo(s * 0.06, -s * 0.7, s * 0.2, -s * 0.92);
+    g.bezierCurveTo(s * 0.9, -s * 0.62, s * 0.95, s * 0.45, 0, s);
+    g.closePath();
+    const lg = g.createLinearGradient(0, s, 0, -s);
+    lg.addColorStop(0, `rgba(${base},1)`);
+    lg.addColorStop(0.55, `rgba(${tip},0.96)`);
+    lg.addColorStop(1, `rgba(${tip},0.9)`);
+    g.fillStyle = lg;
+    g.fill();
+    const hg = g.createRadialGradient(-s * 0.22, -s * 0.15, 0, -s * 0.22, -s * 0.15, s * 0.75);
+    hg.addColorStop(0, 'rgba(255,255,255,0.5)');
+    hg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = hg;
+    g.fill();
+    g.strokeStyle = `rgba(${base},0.5)`;
+    g.lineWidth = 1.1;
+    g.beginPath();
+    g.moveTo(0, s * 0.85);
+    g.quadraticCurveTo(s * 0.06, 0, 0, -s * 0.52);
+    g.stroke();
+    return c;
+  }
+  function buildLeaf(rgb) {
+    const S = 48, c = makeCanvas(S, S), g = c.getContext('2d');
+    g.translate(S / 2, S / 2);
+    const s = 20;
+    g.beginPath();
+    g.moveTo(0, -s);
+    g.quadraticCurveTo(s * 0.78, -s * 0.2, 0, s);
+    g.quadraticCurveTo(-s * 0.78, -s * 0.2, 0, -s);
+    g.closePath();
+    g.fillStyle = `rgba(${rgb},0.92)`;
+    g.fill();
+    g.strokeStyle = 'rgba(255,255,255,0.22)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(0, -s * 0.85);
+    g.lineTo(0, s * 0.9);
+    g.stroke();
+    return c;
+  }
+  function buildFlare(rgb) {
+    const S = 128, hs = S / 2, c = makeCanvas(S, S), g = c.getContext('2d');
+    const hz = g.createLinearGradient(0, 0, S, 0);
+    hz.addColorStop(0, `rgba(${rgb},0)`); hz.addColorStop(0.5, `rgba(${rgb},1)`); hz.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = hz; g.fillRect(0, hs - 1, S, 2);
+    const vt = g.createLinearGradient(0, 0, 0, S);
+    vt.addColorStop(0, `rgba(${rgb},0)`); vt.addColorStop(0.5, `rgba(${rgb},1)`); vt.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = vt; g.fillRect(hs - 1, 0, 2, S);
+    return c;
+  }
+  function blit(ctx, spr, x, y, r, a) {
+    if (a <= 0.004 || r <= 0.25) return;
+    ctx.globalAlpha = a > 1 ? 1 : a;
+    ctx.drawImage(spr, x - r, y - r, r * 2, r * 2);
+  }
+  function blitE(ctx, spr, x, y, rx, ry, a) {
+    if (a <= 0.004) return;
+    ctx.globalAlpha = a > 1 ? 1 : a;
+    ctx.drawImage(spr, x - rx, y - ry, rx * 2, ry * 2);
+  }
+
+  /* ---------- 粒子工厂 ---------- */
+  function newMeteor(w, h, hero) {
+    const ang = rand(2.42, 2.72);
+    const spd = hero ? rand(260, 380) : rand(380, 620);
+    return {
+      x: rand(w * 0.35, w * 1.08), y: rand(-h * 0.05, h * 0.38),
+      vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+      len: hero ? rand(55, 95) : rand(90, 170), wd: hero ? rand(1.2, 1.8) : rand(1.4, 2.2),
+      age: 0, life: hero ? rand(0.6, 0.9) : rand(0.75, 1.15),
+    };
+  }
+  function newBubble(hero, scatter, z = Math.pow(Math.random(), 1.3)) {
+    return {
+      x: Math.random(), y: scatter ? Math.random() * 1.1 : 1.05, z,
+      r: lerp(1.2, hero ? 4.4 : 6.8, z), vy: lerp(12, 42, z),
+      wob: rand(1.2, 2.6), ph: rand(0, TAU), drift: rand(3, 12),
+    };
+  }
+  function newPetal(hero, scatter, z = Math.pow(Math.random(), 1.2)) {
+    const fromLeft = !scatter && Math.random() < 0.35;
+    return {
+      x: scatter ? rand(-0.05, 1.05) : fromLeft ? -0.06 : rand(-0.1, 0.9),
+      y: scatter ? rand(-0.05, 1.05) : fromLeft ? rand(-0.05, 0.7) : -0.08,
+      z, size: lerp(3.6, hero ? 8.5 : 11.5, z),
+      vx: lerp(8, 22, z), vy: lerp(12, 34, z),
+      rot: rand(0, TAU), vr: rand(-1.3, 1.3), tum: rand(0, TAU), vt: rand(1.4, 3.0),
+      sway: rand(8, 24), ph: rand(0, TAU), deep: Math.random() < 0.45,
+    };
+  }
+  function newEmber(scatter) {
+    return {
+      x: rand(0.05, 0.95), y: scatter ? rand(0.3, 1.05) : 1.04,
+      vy: rand(0.03, 0.07), r: rand(0.8, 1.8),
+      age: scatter ? rand(0, 4) : 0, life: rand(4, 8), ph: rand(0, TAU),
+    };
+  }
+  function newFly(hero) {
+    const z = Math.random();
+    return {
+      x: rand(0.05, 0.95), y: rand(0.1, 0.92), vx: 0, vy: 0,
+      tx: rand(0.05, 0.95), ty: rand(0.1, 0.92), z,
+      period: rand(2.4, 4.6), phase: Math.random(),
+      r: lerp(1.1, hero ? 2.2 : 2.7, z), k: Math.random() < 0.6 ? 'a' : 'c', vmax: rand(0.02, 0.05),
+    };
+  }
+  function newLeaf(scatter) {
+    return {
+      x: Math.random(), y: scatter ? Math.random() : -0.06,
+      vy: rand(0.02, 0.045), vx: rand(0.005, 0.018),
+      rot: rand(0, TAU), vr: rand(-0.8, 0.8), tum: rand(0, TAU), vt: rand(1, 2.2),
+      size: rand(5, 9), ph: rand(0, TAU),
+    };
+  }
+  function drawBubbles(ctx, arr, w, h, f, recycle) {
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const b = arr[i];
+      b.y -= (b.vy * f.dt) / Math.max(120, h);
+      if (b.y < -0.05) {
+        if (recycle) Object.assign(b, newBubble(f.hero, false, b.z));
+        else arr.splice(i, 1);
+        continue;
+      }
+      const edge = clamp((1.05 - b.y) / 0.14, 0, 1) * clamp((b.y + 0.02) / 0.16, 0, 1);
+      const x = (b.x - f.px * 0.04 * b.z) * w + Math.sin(f.t * b.wob + b.ph) * b.drift;
+      const y = (b.y - f.py * 0.04 * b.z) * h;
+      const wob = Math.sin(f.t * b.wob * 2.2 + b.ph) * 0.09;
+      const rx = b.r * (1 + wob), ry = b.r * (1 - wob);
+      const a = edge * lerp(0.35, 0.85, b.z) * f.m;
+      ctx.globalAlpha = a * 0.16;
+      ctx.fillStyle = `rgb(${pal.a})`;
+      ctx.beginPath();
+      ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = a * 0.62;
+      ctx.strokeStyle = `rgb(${pal.s})`;
+      ctx.lineWidth = b.z > 0.6 ? 1.1 : 0.8;
+      ctx.stroke();
+      blit(ctx, sprite('core', pal.w), x - rx * 0.38, y - ry * 0.4, Math.max(1.2, b.r * 0.55), a * 0.85);
+    }
+  }
+
+  /* ---------- 六个场景 ---------- */
+  const IMPL = {
+    // 紫罗兰 · 星云极光：三团漂移星云 + 景深星空（亮星带十字星芒）+ 流星（切换主题时流星雨）
+    violet: {
+      init(hero) {
+        return {
+          nebula: ['a', 'b', 'c'].map((k) => ({ k, ox: rand(0.18, 0.82), oy: rand(0.15, 0.85), ax: rand(0.08, 0.16), ay: rand(0.06, 0.12), fx: rand(0.05, 0.1), fy: rand(0.04, 0.08), ph: rand(0, TAU), r: rand(0.42, 0.6) })),
+          stars: Array.from({ length: hero ? 28 : 72 }, () => {
+            const z = Math.pow(Math.random(), 1.7);
+            return { x: Math.random(), y: Math.random(), z, r: lerp(0.45, hero ? 1.5 : 1.9, z), tw: rand(0.5, 2.0), ph: rand(0, TAU), flare: z > 0.78 && Math.random() < 0.55, tint: Math.random() < 0.28 };
+          }),
+          meteors: [],
+          next: rand(0.8, 2.6),
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        const M = Math.max(w, h);
+        ctx.globalCompositeOperation = f.A;
+        const hz = f.L ? 0.1 : 0.15;
+        for (const n of st.nebula) {
+          const x = (n.ox + Math.sin(f.t * n.fx + n.ph) * n.ax - f.px * 0.05) * w;
+          const y = (n.oy + Math.cos(f.t * n.fy + n.ph) * n.ay - f.py * 0.05) * h;
+          blit(ctx, sprite('haze', pal[n.k]), x, y, n.r * M, hz * (0.82 + 0.18 * Math.sin(f.t * 0.27 + n.ph)) * (1 + f.e * 0.5));
+        }
+        const drift = f.dt * 0.006;
+        for (const s of st.stars) {
+          s.x -= drift * (0.25 + s.z);
+          if (s.x < -0.03) { s.x = 1.03; s.y = Math.random(); }
+          const x = (s.x - f.px * 0.035 * s.z) * w;
+          const y = (s.y - f.py * 0.035 * s.z) * h;
+          const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * s.tw * 1.6 + s.ph), 2.4);
+          const a = (0.22 + 0.78 * tw) * lerp(0.32, 1, s.z) * f.m * (1 + f.e * 0.35);
+          blit(ctx, sprite('core', s.tint ? pal.b : pal.s), x, y, s.r * 4.4, a);
+          if (s.flare && tw > 0.3) blit(ctx, sprite('flare', pal.w), x, y, s.r * (8 + 12 * tw), a * 0.7);
+        }
+        st.next -= f.dt * (1 + f.e * 5);
+        if (st.next <= 0) {
+          st.meteors.push(newMeteor(w, h, f.hero));
+          st.next = f.hero ? rand(2.8, 5.5) : rand(2.0, 4.6);
+        }
+        for (let i = st.meteors.length - 1; i >= 0; i--) {
+          const m = st.meteors[i];
+          m.age += f.dt;
+          const p = m.age / m.life;
+          if (p >= 1) { st.meteors.splice(i, 1); continue; }
+          m.x += m.vx * f.dt;
+          m.y += m.vy * f.dt;
+          const fade = bell(p) * f.m;
+          const sp = Math.hypot(m.vx, m.vy) || 1;
+          const tl = m.len * (0.4 + 0.6 * Math.min(1, p * 3));
+          const tx = m.x - (m.vx / sp) * tl, ty = m.y - (m.vy / sp) * tl;
+          const gr = ctx.createLinearGradient(m.x, m.y, tx, ty);
+          gr.addColorStop(0, `rgba(${pal.w},${0.95 * fade})`);
+          gr.addColorStop(0.25, `rgba(${pal.s},${0.55 * fade})`);
+          gr.addColorStop(1, `rgba(${pal.a},0)`);
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = gr;
+          ctx.lineWidth = m.wd;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(m.x, m.y);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          blit(ctx, sprite('core', pal.s), m.x, m.y, m.wd * 5, fade);
+        }
+      },
+    },
+
+    // 海鲸蓝 · 深海涌波：水面透光 + 丁达尔光柱 + 焦散光网 + 海雪 + 摇摆形变的玻璃气泡 + 气泡串
+    ocean: {
+      init(hero) {
+        const ns = hero ? 3 : 5;
+        return {
+          shafts: Array.from({ length: ns }, (_, i) => ({ x: (i + 0.5) / ns + rand(-0.05, 0.05), wd: rand(0.04, 0.09), skew: rand(0.12, 0.24), ph: rand(0, TAU), sp: rand(0.16, 0.34), k: i % 2 ? 'a' : 'b' })),
+          bubbles: Array.from({ length: hero ? 16 : 34 }, () => newBubble(hero, true)),
+          snow: Array.from({ length: hero ? 14 : 34 }, () => ({ x: Math.random(), y: Math.random(), z: Math.random(), ph: rand(0, TAU), vy: rand(0.004, 0.014) })),
+          stream: [],
+          nextStream: rand(1.5, 4),
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        ctx.globalCompositeOperation = f.A;
+        blitE(ctx, sprite('haze', pal.b), w * (0.5 - f.px * 0.06), -h * 0.06, w * 0.75, h * (f.hero ? 0.5 : 0.36), (f.L ? 0.12 : 0.17) * (0.9 + 0.1 * Math.sin(f.t * 0.4)) * (1 + f.e * 0.4));
+        const grads = {};
+        for (const k of ['a', 'b']) {
+          const g = ctx.createLinearGradient(0, 0, 0, h);
+          g.addColorStop(0, `rgba(${pal[k]},0.9)`);
+          g.addColorStop(0.5, `rgba(${pal[k]},0.22)`);
+          g.addColorStop(1, `rgba(${pal[k]},0)`);
+          grads[k] = g;
+        }
+        for (const s of st.shafts) {
+          const sway = Math.sin(f.t * s.sp + s.ph) * 0.035 - f.px * 0.04;
+          const xt = (s.x + sway) * w, xb = xt + s.skew * w, hw = s.wd * w;
+          ctx.globalAlpha = (f.L ? 0.07 : 0.085) * (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(f.t * s.sp * 1.7 + s.ph * 2))) * (1 + f.e * 0.6);
+          ctx.fillStyle = grads[s.k];
+          ctx.beginPath();
+          ctx.moveTo(xt - hw * 0.35, 0);
+          ctx.lineTo(xt + hw * 0.35, 0);
+          ctx.lineTo(xb + hw * 1.2, h);
+          ctx.lineTo(xb - hw * 1.2, h);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.lineWidth = 1.1;
+        ctx.strokeStyle = `rgb(${pal.s})`;
+        const lines = f.hero ? 3 : 5, depth = f.hero ? 0.4 : 0.3;
+        for (let i = 0; i < lines; i++) {
+          const y0 = (h * depth * (i + 0.6)) / lines;
+          ctx.globalAlpha = (f.L ? 0.05 : 0.075) * (1 - (i / lines) * 0.6);
+          ctx.beginPath();
+          for (let x = 0; x <= w + 16; x += 16) {
+            const n = x / w;
+            const y = y0 + Math.sin(n * 11 + f.t * 0.9 + i * 1.7) * 6 + Math.sin(n * 23 - f.t * 1.3 + i) * 3.5;
+            if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+        for (const p of st.snow) {
+          p.y += p.vy * f.dt * (0.4 + p.z);
+          if (p.y > 1.02) { p.y = -0.02; p.x = Math.random(); }
+          const x = (p.x + Math.sin(f.t * 0.5 + p.ph) * 0.006 - f.px * 0.03 * p.z) * w;
+          const y = (p.y - f.py * 0.03 * p.z) * h;
+          blit(ctx, sprite('core', pal.s), x, y, lerp(1.4, 3.6, p.z), (0.18 + 0.32 * p.z) * f.m * (0.6 + 0.4 * Math.sin(f.t * 1.4 + p.ph)));
+        }
+        st.nextStream -= f.dt * (1 + f.e * 4);
+        if (st.nextStream <= 0) {
+          const sx = rand(0.1, 0.9), cnt = f.hero ? 5 : 7;
+          for (let i = 0; i < cnt; i++) {
+            const b = newBubble(f.hero, false, rand(0.55, 0.95));
+            b.x = sx + rand(-0.01, 0.01); b.y = 1.04 + i * 0.035; b.r = rand(1.2, f.hero ? 2.8 : 3.6); b.vy = rand(60, 95);
+            st.stream.push(b);
+          }
+          st.nextStream = f.hero ? rand(3, 6) : rand(2.2, 5);
+        }
+        drawBubbles(ctx, st.bubbles, w, h, f, true);
+        drawBubbles(ctx, st.stream, w, h, f, false);
+        if (f.hero) {
+          ctx.globalCompositeOperation = 'source-over';
+          for (let L = 0; L < 3; L++) {
+            const yb = h * (0.8 + L * 0.055);
+            const amp = 7 - L * 1.6, fr = 0.014 + L * 0.006;
+            const ph = f.t * (0.9 + L * 0.35) * (L % 2 ? -1 : 1) + L;
+            const waveY = (x) => yb + Math.sin(x * fr + ph) * amp + Math.sin(x * fr * 2.3 - ph * 0.7) * amp * 0.35;
+            const g = ctx.createLinearGradient(0, yb - amp, 0, h);
+            g.addColorStop(0, `rgba(${pal[L === 1 ? 'b' : 'a']},${(f.L ? 0.1 : 0.13) + L * 0.03})`);
+            g.addColorStop(1, `rgba(${pal.c},0)`);
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.moveTo(0, h);
+            for (let x = 0; x <= w + 10; x += 10) ctx.lineTo(x, waveY(x));
+            ctx.lineTo(w, h);
+            ctx.closePath();
+            ctx.fill();
+            if (L === 0) {
+              ctx.strokeStyle = `rgba(${pal.s},${f.L ? 0.25 : 0.35})`;
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              for (let x = 0; x <= w + 10; x += 10) { if (x === 0) ctx.moveTo(x, waveY(x)); else ctx.lineTo(x, waveY(x)); }
+              ctx.stroke();
+            }
+          }
+        }
+      },
+    },
+
+    // 青碧玉 · 翡翠极光帘：竖向光束组成的极光帘（下缘亮、上缘带紫）+ 底光 + 微星 + 上浮磷光
+    jade: {
+      init(hero) {
+        const nc = hero ? 2 : 3;
+        return {
+          curtains: Array.from({ length: nc }, (_, i) => ({
+            y: hero ? 0.58 + i * 0.16 : 0.4 + i * 0.13,
+            amp: rand(0.035, 0.075), f1: rand(1.1, 2.2), f2: rand(3.2, 5.6),
+            sp: rand(0.1, 0.22) * (i % 2 ? -1 : 1), ph: rand(0, TAU),
+            hgt: hero ? rand(0.42, 0.6) : rand(0.3, 0.46), k: i === 1 ? 'b' : 'a',
+          })),
+          stars: Array.from({ length: hero ? 10 : 30 }, () => ({ x: Math.random(), y: Math.random() * 0.5, z: Math.random(), ph: rand(0, TAU), tw: rand(0.6, 1.8) })),
+          motes: Array.from({ length: hero ? 14 : 30 }, () => ({ x: Math.random(), y: Math.random(), z: Math.random(), vy: rand(0.01, 0.035), ph: rand(0, TAU) })),
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        ctx.globalCompositeOperation = f.A;
+        for (const s of st.stars) {
+          const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * s.tw * 1.5 + s.ph), 2);
+          blit(ctx, sprite('core', pal.w), (s.x - f.px * 0.02 * s.z) * w, (s.y - f.py * 0.02 * s.z) * h, lerp(1.2, 3, s.z), (0.12 + 0.4 * tw) * f.m);
+        }
+        const step = f.hero ? 6 : 9;
+        const boost = 1 + f.e * 0.7;
+        for (const c of st.curtains) {
+          const spr = sprite('strip', pal[c.k], pal.c);
+          blitE(ctx, sprite('haze', pal[c.k]), w * (0.5 - f.px * 0.04), h * c.y, w * 0.6, h * 0.16, (f.L ? 0.05 : 0.07) * boost);
+          const base = (f.L ? 0.16 : 0.22) * boost;
+          const ph = f.t * c.sp;
+          const dir = c.sp < 0 ? -1 : 1;
+          for (let x = -step; x <= w + step; x += step) {
+            const n = x / w;
+            const ey = h * (c.y + c.amp * boost * (Math.sin(n * c.f1 * TAU + ph * 2 + c.ph) + 0.45 * Math.sin(n * c.f2 * TAU - ph * 3.1)));
+            const ch = h * c.hgt * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(n * 7.3 + f.t * 0.7 + c.ph)));
+            const ray = Math.pow(0.5 + 0.5 * Math.sin(n * c.f2 * 9 + f.t * 1.1 * dir + c.ph * 3), 1.8);
+            const env = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(n * 2.1 - f.t * 0.18 + c.ph));
+            ctx.globalAlpha = Math.min(1, base * (0.25 + 0.75 * ray) * env);
+            ctx.drawImage(spr, x - f.px * 0.05 * w, ey - ch, step + 1.5, ch * 1.06);
+          }
+        }
+        for (const m of st.motes) {
+          m.y -= m.vy * f.dt * (0.5 + m.z);
+          if (m.y < -0.03) { m.y = 1.03; m.x = Math.random(); }
+          const x = (m.x + Math.sin(f.t * 0.6 + m.ph) * 0.01 - f.px * 0.04 * m.z) * w;
+          const y = (m.y - f.py * 0.04 * m.z) * h;
+          blit(ctx, sprite('core', pal.s), x, y, lerp(1.6, 4.2, m.z), (0.2 + 0.5 * (0.5 + 0.5 * Math.sin(f.t * 2 + m.ph))) * lerp(0.4, 1, m.z) * f.m);
+        }
+      },
+    },
+
+    // 樱绯红 · 樱吹雪：暖粉暮光 + 失焦光斑 + 带渐变/高光/中脉的立体花瓣（景深 + 3D 翻转）+ 阵风
+    sakura: {
+      init(hero) {
+        return {
+          bokeh: Array.from({ length: hero ? 4 : 9 }, () => ({ x: Math.random(), y: Math.random(), r: rand(0.04, 0.11), k: pick(['a', 'c', 'b']), ph: rand(0, TAU), sp: rand(0.15, 0.35) })),
+          petals: Array.from({ length: hero ? 14 : 32 }, () => newPetal(hero, true)),
+          flecks: Array.from({ length: hero ? 8 : 18 }, () => ({ x: Math.random(), y: Math.random(), ph: rand(0, TAU), tw: rand(0.8, 2) })),
+          gust: 0,
+          nextGust: rand(3, 7),
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        const M = Math.max(w, h);
+        ctx.globalCompositeOperation = f.A;
+        blit(ctx, sprite('haze', pal.a), w * (0.86 - f.px * 0.04), h * (0.12 - f.py * 0.04), M * 0.5, (f.L ? 0.1 : 0.13) * (1 + f.e * 0.4));
+        for (const b of st.bokeh) {
+          const x = (b.x + Math.sin(f.t * b.sp + b.ph) * 0.02 - f.px * 0.02) * w;
+          const y = (b.y + Math.cos(f.t * b.sp * 0.8 + b.ph) * 0.02 - f.py * 0.02) * h;
+          blit(ctx, sprite('bokeh', pal[b.k]), x, y, b.r * M, (f.L ? 0.1 : 0.12) * (0.6 + 0.4 * Math.sin(f.t * b.sp * 2 + b.ph)));
+        }
+        for (const fl of st.flecks) {
+          const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * fl.tw * 1.7 + fl.ph), 3);
+          blit(ctx, sprite('core', pal.w), fl.x * w, fl.y * h, 2.6, tw * 0.6 * f.m);
+        }
+        st.nextGust -= f.dt;
+        if (st.nextGust <= 0 || (f.e > 0.85 && st.gust < 0.4)) { st.gust = 1; st.nextGust = rand(5, 10); }
+        st.gust *= Math.exp(-f.dt * 0.9);
+        const wind = 1 + st.gust * 2.4;
+        ctx.globalCompositeOperation = 'source-over';
+        const sprDeep = sprite('petal', pal.a, pal.b);
+        const sprLight = sprite('petal', pal.w, pal.a);
+        for (const p of st.petals) {
+          p.x += ((p.vx * wind + Math.sin(f.t * 1.1 + p.ph) * p.sway) * f.dt) / Math.max(240, w);
+          p.y += (p.vy * (1 - st.gust * 0.25) * f.dt) / Math.max(180, h);
+          p.rot += p.vr * f.dt * (1 + st.gust);
+          p.tum += p.vt * f.dt * (1 + st.gust * 0.8);
+          if (p.y > 1.08 || p.x > 1.1) Object.assign(p, newPetal(f.hero, false, p.z));
+          const x = (p.x - f.px * 0.05 * p.z) * w, y = (p.y - f.py * 0.05 * p.z) * h;
+          const s = p.size / 26;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(p.rot);
+          ctx.scale(s * (0.82 + 0.18 * Math.sin(p.tum * 0.7 + p.ph)), s * Math.max(0.14, Math.abs(Math.cos(p.tum))));
+          ctx.globalAlpha = lerp(0.35, 0.92, p.z) * (f.L ? 0.85 : 0.9);
+          ctx.drawImage(p.deep ? sprDeep : sprLight, -32, -32, 64, 64);
+          ctx.restore();
+        }
+      },
+    },
+
+    // 琥珀金 · 鎏金日曜：呼吸的太阳 + 缓慢摆动的光扇 + 跟随指针的镜头光晕 + 随光强变化的金尘 + 余烬
+    amber: {
+      init(hero) {
+        const nr = hero ? 6 : 9;
+        return {
+          sun: { x: hero ? 0.94 : 0.92, y: hero ? 0.02 : 0.03 },
+          rays: Array.from({ length: nr }, (_, i) => ({ ang: lerp(1.78, 2.98, i / (nr - 1)) + rand(-0.05, 0.05), wd: rand(0.03, 0.075), ph: rand(0, TAU), sp: rand(0.22, 0.5) })),
+          dust: Array.from({ length: hero ? 24 : 52 }, () => ({ x: Math.random(), y: Math.random(), z: Math.pow(Math.random(), 1.4), vx: 0, vy: 0, ph: rand(0, TAU), tw: rand(0.6, 1.8) })),
+          embers: Array.from({ length: hero ? 8 : 16 }, () => newEmber(true)),
+          ghosts: [
+            { d: 0.42, r: 0.045, k: 'c', a: 0.1, ring: false },
+            { d: 0.62, r: 0.022, k: 'a', a: 0.16, ring: false },
+            { d: 0.86, r: 0.085, k: 'b', a: 0.06, ring: true },
+            { d: 1.12, r: 0.036, k: 'c', a: 0.11, ring: false },
+            { d: 1.34, r: 0.06, k: 'a', a: 0.05, ring: true },
+          ],
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        const M = Math.max(w, h);
+        ctx.globalCompositeOperation = f.A;
+        const sx = st.sun.x * w - f.px * 0.03 * w, sy = st.sun.y * h - f.py * 0.03 * h;
+        const pulse = 0.85 + 0.15 * Math.sin(f.t * 0.6) + f.e * 0.5;
+        blit(ctx, sprite('haze', pal.b), sx, sy, M * 0.62, (f.L ? 0.14 : 0.2) * pulse);
+        blit(ctx, sprite('glow', pal.w), sx, sy, M * 0.12, (f.L ? 0.16 : 0.3) * pulse);
+        const len = Math.hypot(w, h) * 1.25;
+        const rg = ctx.createRadialGradient(sx, sy, 0, sx, sy, len);
+        rg.addColorStop(0, `rgba(${pal.w},0.9)`);
+        rg.addColorStop(0.25, `rgba(${pal.c},0.42)`);
+        rg.addColorStop(0.7, `rgba(${pal.a},0.08)`);
+        rg.addColorStop(1, `rgba(${pal.a},0)`);
+        ctx.fillStyle = rg;
+        for (const r of st.rays) {
+          const a0 = r.ang + Math.sin(f.t * 0.06 + r.ph) * 0.05;
+          const hw = r.wd * (0.8 + 0.2 * Math.sin(f.t * r.sp + r.ph));
+          ctx.globalAlpha = (f.L ? 0.08 : 0.11) * (0.4 + 0.6 * (0.5 + 0.5 * Math.sin(f.t * r.sp * 1.3 + r.ph))) * (1 + f.e * 0.8);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx + Math.cos(a0 - hw) * len, sy + Math.sin(a0 - hw) * len);
+          ctx.lineTo(sx + Math.cos(a0 + hw) * len, sy + Math.sin(a0 + hw) * len);
+          ctx.closePath();
+          ctx.fill();
+        }
+        const tx = lerp(0.5, f.ax, 0.55) * w, ty = lerp(0.55, f.ay, 0.55) * h;
+        for (const g of st.ghosts) {
+          const gx = sx + (tx - sx) * g.d * 1.15, gy = sy + (ty - sy) * g.d * 1.15;
+          const gr = g.r * M;
+          const ga = g.a * (f.L ? 0.6 : 1) * (1 + f.e * 0.9);
+          if (g.ring) {
+            ctx.globalAlpha = Math.min(1, ga * 0.9);
+            ctx.strokeStyle = `rgb(${pal[g.k]})`;
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.arc(gx, gy, gr, 0, TAU);
+            ctx.stroke();
+            blit(ctx, sprite('glow', pal[g.k]), gx, gy, gr * 1.1, ga * 0.35);
+          } else {
+            blit(ctx, sprite('bokeh', pal[g.k]), gx, gy, gr, ga);
+          }
+        }
+        const damp = Math.pow(0.97, f.dt * 45);
+        for (const d of st.dust) {
+          d.vx = (d.vx + (Math.random() - 0.5) * f.dt * 0.02) * damp;
+          d.vy = (d.vy + (Math.random() - 0.5) * f.dt * 0.02 - f.dt * 0.0012) * damp;
+          d.x += d.vx * f.dt;
+          d.y += d.vy * f.dt;
+          if (d.x < -0.02) d.x = 1.02; else if (d.x > 1.02) d.x = -0.02;
+          if (d.y < -0.02) d.y = 1.02; else if (d.y > 1.02) d.y = -0.02;
+          const x = (d.x - f.px * 0.04 * d.z) * w, y = (d.y - f.py * 0.04 * d.z) * h;
+          const near = 1 - clamp(Math.hypot((x - sx) / w, (y - sy) / h) / 1.2, 0, 1);
+          const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * d.tw * 2 + d.ph), 2.6);
+          blit(ctx, sprite('core', pal.c), x, y, lerp(1.2, 3.4, d.z), (0.12 + 0.6 * tw) * (0.45 + 0.55 * near) * lerp(0.4, 1, d.z) * f.m);
+        }
+        for (const e of st.embers) {
+          e.age += f.dt;
+          e.y -= e.vy * f.dt;
+          e.x += Math.sin(f.t * 1.3 + e.ph) * 0.0006;
+          if (e.age > e.life || e.y < -0.03) Object.assign(e, newEmber(false));
+          const flick = 0.7 + 0.3 * Math.sin(f.t * 9 + e.ph);
+          blit(ctx, sprite('core', pal.b), (e.x - f.px * 0.05) * w, (e.y - f.py * 0.05) * h, e.r * 3.4, bell(e.age / e.life) * flick * 0.85 * f.m);
+        }
+      },
+    },
+
+    // 森翠绿 · 流萤秘境：林冠光斑 + 底部薄雾 + 真实闪烁节律的流萤（会被指针吸引、偶尔波浪式同步闪）+ 飘叶
+    forest: {
+      init(hero) {
+        return {
+          canopy: Array.from({ length: hero ? 5 : 11 }, () => ({ x: Math.random(), y: rand(0, 0.5), r: rand(0.04, 0.1), k: pick(['a', 'c', 'b']), ph: rand(0, TAU), sp: rand(0.2, 0.45) })),
+          flies: Array.from({ length: hero ? 12 : 30 }, () => newFly(hero)),
+          leaves: Array.from({ length: hero ? 3 : 6 }, () => newLeaf(true)),
+          nextSync: rand(7, 13),
+        };
+      },
+      draw(ctx, st, w, h, f) {
+        const M = Math.max(w, h);
+        ctx.globalCompositeOperation = f.A;
+        blitE(ctx, sprite('haze', pal.b), w * 0.5, h * 1.02, w * 0.75, h * 0.22, (f.L ? 0.08 : 0.1) * (0.85 + 0.15 * Math.sin(f.t * 0.25)));
+        for (const c of st.canopy) {
+          const br = Math.pow(0.5 + 0.5 * Math.sin(f.t * c.sp + c.ph), 1.5);
+          blit(ctx, sprite('bokeh', pal[c.k]), (c.x - f.px * 0.02) * w, (c.y - f.py * 0.02) * h, c.r * M, (f.L ? 0.07 : 0.09) * (0.35 + 0.65 * br));
+        }
+        st.nextSync -= f.dt * (1 + f.e * 6);
+        if (st.nextSync <= 0) {
+          for (const fl of st.flies) fl.phase = (((-(f.t + fl.x * 1.1) / fl.period) % 1) + 1) % 1;
+          st.nextSync = rand(9, 16);
+        }
+        const aspect = w / Math.max(1, h);
+        const damp = Math.pow(0.985, f.dt * 45);
+        for (const fl of st.flies) {
+          const dx = fl.tx - fl.x, dy = fl.ty - fl.y;
+          const dd = Math.hypot(dx, dy) || 1;
+          if (dd < 0.03 || Math.random() < f.dt * 0.15) { fl.tx = rand(0.04, 0.96); fl.ty = rand(0.08, 0.94); }
+          let ax = (dx / dd) * 0.02, ay = (dy / dd) * 0.02;
+          let vmax = fl.vmax;
+          if (f.pin) {
+            const qx = f.ax - fl.x, qy = f.ay - fl.y;
+            const pd = Math.hypot(qx * aspect, qy);
+            if (pd < 0.24 && pd > 0.015) {
+              const pull = (1 - pd / 0.24) * 0.07;
+              ax += (qx / pd) * pull;
+              ay += (qy / pd) * pull;
+              vmax *= 1.6;
+            }
+          }
+          fl.vx = (fl.vx + ax * f.dt) * damp;
+          fl.vy = (fl.vy + ay * f.dt) * damp;
+          const vv = Math.hypot(fl.vx, fl.vy);
+          if (vv > vmax) { fl.vx *= vmax / vv; fl.vy *= vmax / vv; }
+          fl.x = clamp(fl.x + fl.vx * f.dt, 0.01, 0.99);
+          fl.y = clamp(fl.y + fl.vy * f.dt, 0.02, 0.98);
+          const p = (((f.t / fl.period + fl.phase) % 1) + 1) % 1;
+          const flash = p < 0.07 ? p / 0.07 : Math.exp(-(p - 0.07) * 6.5);
+          const glow = 0.14 + 0.86 * flash;
+          const x = (fl.x - f.px * 0.03 * fl.z) * w, y = (fl.y - f.py * 0.03 * fl.z) * h;
+          blit(ctx, sprite('glow', pal[fl.k]), x, y, fl.r * (6 + 6 * flash), glow * 0.55 * lerp(0.5, 1, fl.z) * (f.L ? 0.8 : 1) * (1 + f.e * 0.3));
+          blit(ctx, sprite('core', pal.s), x, y, fl.r * 2.2, glow * lerp(0.55, 1, fl.z) * f.m);
+        }
+        ctx.globalCompositeOperation = 'source-over';
+        const lspr = sprite('leaf', pal.b);
+        for (const lf of st.leaves) {
+          lf.y += lf.vy * f.dt;
+          lf.x += (lf.vx + Math.sin(f.t * 0.8 + lf.ph) * 0.012) * f.dt;
+          lf.rot += lf.vr * f.dt;
+          lf.tum += lf.vt * f.dt;
+          if (lf.y > 1.08 || lf.x > 1.08) Object.assign(lf, newLeaf(false));
+          const s = lf.size / 20;
+          ctx.save();
+          ctx.translate((lf.x - f.px * 0.05) * w, (lf.y - f.py * 0.05) * h);
+          ctx.rotate(lf.rot);
+          ctx.scale(s * (0.8 + 0.2 * Math.sin(lf.tum)), s * Math.max(0.2, Math.abs(Math.cos(lf.tum))));
+          ctx.globalAlpha = f.L ? 0.45 : 0.32;
+          ctx.drawImage(lspr, -24, -24, 48, 48);
+          ctx.restore();
+        }
+      },
+    },
+  };
+
+  /* ---------- 主题专属点击特效 ---------- */
+  function drawRing(ctx, x, y, r, rgb, a, lw) {
+    if (a <= 0.004 || r <= 0.5) return;
+    ctx.globalAlpha = a > 1 ? 1 : a;
+    ctx.strokeStyle = `rgb(${rgb})`;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, TAU);
+    ctx.stroke();
+  }
+  function makeClickBurst(sc, x, y, p, L) {
+    if (sc === 'ocean') {
+      return {
+        scene: sc, x, y, p, L, age: 0, life: 0.86, rot: rand(0, TAU),
+        items: Array.from({ length: 7 }, (_, i) => {
+          const ang = (i / 7) * TAU + rand(-0.35, 0.35);
+          return { ang, spd: rand(28, 56), r: rand(1.7, 3.6), ph: rand(0, TAU), wob: rand(5, 8.5), lift: rand(26, 46) };
+        }),
+      };
+    }
+    if (sc === 'jade') {
+      return {
+        scene: sc, x, y, p, L, age: 0, life: 0.80, rot: rand(-0.35, 0.35),
+        items: Array.from({ length: 7 }, (_, i) => ({
+          ang: (i / 7) * TAU + rand(-0.28, 0.28), dist: rand(24, 48), r: rand(1.4, 2.5),
+          lift: rand(10, 22), tint: i % 3 === 0, ph: rand(0, TAU),
+        })),
+      };
+    }
+    if (sc === 'sakura') {
+      return {
+        scene: sc, x, y, p, L, age: 0, life: 0.92, rot: rand(0, TAU),
+        items: Array.from({ length: 7 }, (_, i) => ({
+          ang: (i / 7) * TAU + rand(-0.3, 0.3), spd: rand(34, 68), size: rand(4.5, 7.6),
+          rot: rand(0, TAU), vr: rand(-4.2, 4.2), tum: rand(0, TAU), vt: rand(4, 7),
+          deep: i % 2 === 0, driftX: rand(10, 24), sinkY: rand(18, 34),
+        })),
+        pollen: Array.from({ length: 5 }, () => ({
+          ang: rand(0, TAU), dist: rand(16, 38), r: rand(1.1, 2.0), ph: rand(0, TAU),
+        })),
+      };
+    }
+    if (sc === 'amber') {
+      return {
+        scene: sc, x, y, p, L, age: 0, life: 0.76, rot: rand(0, TAU),
+        rays: Array.from({ length: 8 }, (_, i) => ({
+          ang: (i / 8) * TAU + rand(-0.08, 0.08), len: rand(26, 44), w: rand(1.4, 2.4),
+        })),
+        items: Array.from({ length: 8 }, (_, i) => ({
+          ang: (i / 8) * TAU + rand(-0.3, 0.3), dist: rand(24, 52), r: rand(1.4, 2.7),
+          lift: rand(14, 28), warm: i % 2 === 0,
+        })),
+      };
+    }
+    if (sc === 'forest') {
+      return {
+        scene: sc, x, y, p, L, age: 0, life: 0.94, rot: rand(0, TAU),
+        items: Array.from({ length: 7 }, (_, i) => ({
+          x, y, ang: (i / 7) * TAU + rand(-0.35, 0.35), angVel: rand(-2.8, 2.8),
+          spd: rand(46, 78), r: rand(1.6, 2.6), ph: rand(0, TAU), alt: i % 3 === 0,
+        })),
+        leaves: Array.from({ length: 3 }, (_, i) => ({
+          ang: (i / 3) * TAU + rand(-0.4, 0.4), dist: rand(20, 38), size: rand(4.5, 6.8),
+          rot: rand(0, TAU), vr: rand(-3.2, 3.2), tum: rand(0, TAU), vt: rand(3, 5.5),
+        })),
+      };
+    }
+    // violet 默认：星云极光 · 星芒微爆
+    return {
+      scene: 'violet', x, y, p, L, age: 0, life: 0.78, rot: rand(-0.4, 0.4),
+      items: Array.from({ length: 9 }, (_, i) => ({
+        ang: (i / 9) * TAU + rand(-0.26, 0.26), dist: rand(26, 52), r: lerp(1.3, 2.4, i % 3 === 0 ? 1 : Math.random()),
+        tint: i % 3 === 0, lead: i < 3, ph: rand(0, TAU),
+      })),
+    };
+  }
+  function drawClickBursts(ctx, w, h, dt) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, w, h);
+    for (let i = clickBursts.length - 1; i >= 0; i--) {
+      const b = clickBursts[i];
+      b.age += dt;
+      if (b.age >= b.life) { clickBursts.splice(i, 1); continue; }
+      const t = b.age / b.life;
+      const ease = 1 - Math.pow(1 - t, 3);
+      const fade = (1 - t) * (1 - t);
+      const { p, L } = b;
+      const m = L ? 0.8 : 1;
+      ctx.globalCompositeOperation = L ? 'source-over' : 'lighter';
+
+      if (b.scene === 'ocean') {
+        drawRing(ctx, b.x, b.y, lerp(5, 44, ease), p.s, fade * 0.58 * m, 1.45 * (1 - t * 0.4));
+        if (t > 0.14) {
+          const t2 = (t - 0.14) / 0.86;
+          const e2 = 1 - Math.pow(1 - t2, 2.5);
+          drawRing(ctx, b.x, b.y, lerp(4, 30, e2), p.a, (1 - t2) * (1 - t2) * 0.48 * m, 1.1);
+        }
+        ctx.globalCompositeOperation = 'source-over';
+        for (const it of b.items) {
+          const d = it.spd * Math.pow(t, 0.65);
+          const bx = b.x + Math.cos(it.ang) * d + Math.sin(b.age * it.wob + it.ph) * 4.5;
+          const by = b.y + Math.sin(it.ang) * d - it.lift * t * t;
+          const a = bell(t) * 0.86 * m;
+          ctx.globalAlpha = a * 0.18;
+          ctx.fillStyle = `rgb(${p.a})`;
+          ctx.beginPath(); ctx.arc(bx, by, it.r, 0, TAU); ctx.fill();
+          ctx.globalAlpha = a * 0.68;
+          ctx.strokeStyle = `rgb(${p.s})`;
+          ctx.lineWidth = 0.95;
+          ctx.stroke();
+          blit(ctx, sprite('core', p.w), bx - it.r * 0.35, by - it.r * 0.35, Math.max(1.2, it.r * 0.55), a * 0.88);
+        }
+      } else if (b.scene === 'jade') {
+        const rr = lerp(6, 34, ease);
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(b.rot + ease * 0.45);
+        ctx.globalAlpha = fade * 0.68 * m;
+        ctx.strokeStyle = `rgb(${p.s})`;
+        ctx.lineWidth = 1.4 * (1 - t * 0.35);
+        ctx.beginPath();
+        ctx.moveTo(0, -rr); ctx.lineTo(rr, 0); ctx.lineTo(0, rr); ctx.lineTo(-rr, 0); ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+        const arcR = lerp(8, 40, ease);
+        ctx.globalAlpha = fade * 0.56 * m;
+        ctx.lineCap = 'round';
+        ctx.lineWidth = 2.0 * (1 - t * 0.45);
+        ctx.strokeStyle = `rgb(${p.a})`;
+        ctx.beginPath(); ctx.arc(b.x, b.y, arcR, b.rot - 0.55, b.rot + 0.55); ctx.stroke();
+        ctx.strokeStyle = `rgb(${p.c})`;
+        ctx.beginPath(); ctx.arc(b.x, b.y, arcR, b.rot + Math.PI - 0.55, b.rot + Math.PI + 0.55); ctx.stroke();
+        ctx.lineCap = 'butt';
+        blit(ctx, sprite('glow', p.s), b.x, b.y, lerp(10, 26, ease), (1 - t) * 0.34 * m);
+        for (const it of b.items) {
+          const d = it.dist * ease;
+          const x = b.x + Math.cos(it.ang) * d;
+          const y = b.y + Math.sin(it.ang) * d - it.lift * t;
+          const tw = 0.55 + 0.45 * Math.sin(b.age * 16 + it.ph);
+          blit(ctx, sprite('core', it.tint ? p.c : p.s), x, y, it.r * 3.8, fade * tw * 0.85 * m);
+        }
+      } else if (b.scene === 'sakura') {
+        blit(ctx, sprite('glow', p.a), b.x, b.y, lerp(10, 32, ease), Math.max(0, 1 - t * 1.8) * 0.34 * m);
+        ctx.globalCompositeOperation = 'source-over';
+        for (const it of b.items) {
+          const d = it.spd * (1 - Math.pow(1 - t, 2.2));
+          const x = b.x + Math.cos(it.ang) * d + it.driftX * t * t;
+          const y = b.y + Math.sin(it.ang) * d + it.sinkY * t * t;
+          const sc = (it.size / 26) * (0.7 + 0.3 * bell(t));
+          const pspr = sprite('petal', it.deep ? p.b : p.a, p.c);
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(it.rot + it.vr * b.age);
+          ctx.scale(sc, sc * (0.28 + 0.72 * Math.abs(Math.cos(it.tum + it.vt * b.age))));
+          ctx.globalAlpha = clamp(t * 7, 0, 1) * (1 - Math.pow(t, 2.1)) * (L ? 0.92 : 0.88);
+          ctx.drawImage(pspr, -32, -32, 64, 64);
+          ctx.restore();
+        }
+        ctx.globalCompositeOperation = L ? 'source-over' : 'lighter';
+        for (const pl of b.pollen) {
+          const d = pl.dist * ease;
+          const tw = 0.5 + 0.5 * Math.sin(b.age * 14 + pl.ph);
+          blit(ctx, sprite('core', p.w), b.x + Math.cos(pl.ang) * d, b.y + Math.sin(pl.ang) * d, pl.r * 3.4, fade * tw * 0.75 * m);
+        }
+      } else if (b.scene === 'amber') {
+        drawRing(ctx, b.x, b.y, lerp(6, 36, ease), p.s, fade * 0.45 * m, 1.2);
+        const fSz = lerp(12, 34, ease);
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(b.rot + ease * 0.42);
+        blit(ctx, sprite('flare', p.w), 0, 0, fSz, fade * 0.78 * m);
+        ctx.globalAlpha = fade * 0.74 * m;
+        for (const ry of b.rays) {
+          const len = ry.len * ease;
+          const inner = 5 + ease * 10;
+          if (len > inner) {
+            ctx.save();
+            ctx.rotate(ry.ang);
+            const lg = ctx.createLinearGradient(inner, 0, len, 0);
+            lg.addColorStop(0, `rgba(${p.w},0)`);
+            lg.addColorStop(0.35, `rgba(${p.s},0.92)`);
+            lg.addColorStop(1, `rgba(${p.a},0)`);
+            ctx.strokeStyle = lg;
+            ctx.lineWidth = ry.w * (1 - t * 0.45);
+            ctx.beginPath(); ctx.moveTo(inner, 0); ctx.lineTo(len, 0); ctx.stroke();
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+        for (const it of b.items) {
+          const d = it.dist * ease;
+          const x = b.x + Math.cos(it.ang) * d;
+          const y = b.y + Math.sin(it.ang) * d - it.lift * t * t;
+          blit(ctx, sprite('core', it.warm ? p.a : p.c), x, y, it.r * 3.8, fade * 0.9 * m);
+        }
+      } else if (b.scene === 'forest') {
+        drawRing(ctx, b.x, b.y, lerp(6, 36, ease), p.s, fade * 0.44 * m, 1.25);
+        ctx.globalCompositeOperation = 'source-over';
+        const lspr = sprite('leaf', p.b);
+        for (const lf of b.leaves) {
+          const d = lf.dist * ease;
+          const sc = lf.size / 20;
+          ctx.save();
+          ctx.translate(b.x + Math.cos(lf.ang) * d, b.y + Math.sin(lf.ang) * d + 12 * t * t);
+          ctx.rotate(lf.rot + lf.vr * b.age);
+          ctx.scale(sc * (0.78 + 0.22 * Math.sin(lf.tum + lf.vt * b.age)), sc * Math.max(0.25, Math.abs(Math.cos(lf.tum + lf.vt * b.age))));
+          ctx.globalAlpha = bell(t) * (L ? 0.85 : 0.72);
+          ctx.drawImage(lspr, -24, -24, 48, 48);
+          ctx.restore();
+        }
+        ctx.globalCompositeOperation = L ? 'source-over' : 'lighter';
+        for (const fl of b.items) {
+          fl.ang += fl.angVel * dt;
+          const sp = fl.spd * (1 - t * 0.65);
+          fl.x += Math.cos(fl.ang) * sp * dt;
+          fl.y += Math.sin(fl.ang) * sp * dt - 8 * dt;
+          const gl = 0.48 + 0.52 * Math.sin(b.age * 11 + fl.ph);
+          blit(ctx, sprite('core', fl.alt ? p.c : p.s), fl.x, fl.y, fl.r * 4.4, bell(t) * gl * 0.94 * m);
+        }
+      } else {
+        drawRing(ctx, b.x, b.y, lerp(6, 38, ease), p.a, fade * 0.48 * m, 1.3);
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(b.rot + ease * 0.55);
+        blit(ctx, sprite('flare', p.s), 0, 0, lerp(14, 34, ease), fade * 0.85 * m);
+        ctx.restore();
+        blit(ctx, sprite('glow', p.a), b.x, b.y, lerp(8, 22, ease), (1 - t) * 0.38 * m);
+        for (const it of b.items) {
+          const d = it.dist * ease;
+          const x = b.x + Math.cos(it.ang) * d;
+          const y = b.y + Math.sin(it.ang) * d;
+          const tw = 0.5 + 0.5 * Math.sin(b.age * 16 + it.ph);
+          const col = it.tint ? p.b : p.s;
+          blit(ctx, sprite('core', col), x, y, it.r * 4.0, fade * tw * 0.92 * m);
+          if (it.lead) blit(ctx, sprite('flare', col), x, y, it.r * 3.6, fade * tw * 0.68 * m);
+        }
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---------- 尺寸 / 指针 ---------- */
+  function ensureEls() {
+    if (!stageEl) { stageEl = $('ambient-stage'); stageCtx = stageEl ? stageEl.getContext('2d') : null; }
+    if (!heroEl) { heroEl = $('hero-fx-canvas'); heroCtx = heroEl ? heroEl.getContext('2d') : null; }
+    if (!clickEl) { clickEl = $('click-fx-canvas'); clickCtx = clickEl ? clickEl.getContext('2d') : null; }
+    if (!heroCard) heroCard = $('hero-card');
+    if (!workspaceEl) workspaceEl = document.querySelector('.workspace');
+  }
+  function fitCanvas(el, ctx, w, h, dpr) {
+    el.width = Math.round(w * dpr);
+    el.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  function doResize() {
+    ensureEls();
+    needsResize = false;
+    rectDirty = true;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    if (stageEl && stageCtx && workspaceEl) {
+      const w = workspaceEl.clientWidth, h = workspaceEl.clientHeight;
+      if (w > 0 && h > 0 && (w !== stageW || h !== stageH || stageEl.width !== Math.round(w * dpr))) {
+        stageW = w; stageH = h;
+        fitCanvas(stageEl, stageCtx, w, h, dpr);
+      }
+    }
+    if (heroEl && heroCtx && heroCard) {
+      const w = heroCard.clientWidth, h = heroCard.clientHeight;
+      if (w > 0 && h > 0 && (w !== heroW || h !== heroH || heroEl.width !== Math.round(w * dpr))) {
+        heroW = w; heroH = h;
+        fitCanvas(heroEl, heroCtx, w, h, dpr);
+      }
+    }
+    if (clickEl && clickCtx) {
+      const w = window.innerWidth, h = window.innerHeight;
+      if (w > 0 && h > 0 && (w !== clickW || h !== clickH || clickEl.width !== Math.round(w * dpr))) {
+        clickW = w; clickH = h;
+        fitCanvas(clickEl, clickCtx, w, h, dpr);
+      }
+    }
+  }
+  function refreshRects() {
+    rectDirty = false;
+    stageRect = workspaceEl ? workspaceEl.getBoundingClientRect() : null;
+    heroRect = heroCard ? heroCard.getBoundingClientRect() : null;
+  }
+  window.addEventListener('pointermove', (e) => {
+    if (!rafId) return;
+    if (rectDirty) refreshRects();
+    if (stageRect && stageRect.width > 0) {
+      ptr.tsx = clamp((e.clientX - stageRect.left) / stageRect.width, 0, 1);
+      ptr.tsy = clamp((e.clientY - stageRect.top) / stageRect.height, 0, 1);
+    }
+    if (heroRect && heroRect.width > 0) {
+      const hx = (e.clientX - heroRect.left) / heroRect.width;
+      const hy = (e.clientY - heroRect.top) / heroRect.height;
+      ptr.inHero = activePage === 'dash' && hx >= 0 && hx <= 1 && hy >= 0 && hy <= 1;
+      ptr.thx = clamp(hx, -0.3, 1.3);
+      ptr.thy = clamp(hy, -0.3, 1.3);
+    }
+    ptr.active = true;
+  }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', () => {
+    ptr.tsx = ptr.tsy = 0.5;
+    ptr.inHero = false;
+    ptr.active = false;
+  });
+  $('main-scroll')?.addEventListener('scroll', () => { rectDirty = true; }, { passive: true });
+
+  /* ---------- 主循环 ---------- */
+  function shouldRun() {
+    return ambientMotion && !document.hidden && !hostHidden && !(rmq && rmq.matches);
+  }
+  function frameInfo(dt, hero) {
+    const ax = hero ? ptr.hx : ptr.sx, ay = hero ? ptr.hy : ptr.sy;
+    return {
+      t: time, dt, hero, ax, ay, px: ax - 0.5, py: ay - 0.5,
+      pin: hero ? ptr.inHero : ptr.active,
+      e: clamp(energy + hoverEnergy * (hero ? 0.55 : 0.18), 0, 1.5),
+      L: isLight, A: isLight ? 'source-over' : 'lighter', m: isLight ? 0.72 : 1,
+    };
+  }
+  function paint(ctx, w, h, impl, st, f) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, w, h);
+    impl.draw(ctx, st, w, h, f);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+  function clearAll() {
+    if (stageCtx && stageW) stageCtx.clearRect(0, 0, stageW, stageH);
+    if (heroCtx && heroW) heroCtx.clearRect(0, 0, heroW, heroH);
+    if (clickCtx && clickW) clickCtx.clearRect(0, 0, clickW, clickH);
+    clickBursts.length = 0;
+    clickDirty = false;
+  }
+  function loop(now) {
+    rafId = 0;
+    if (!shouldRun()) { clearAll(); return; }
+    rafId = requestAnimationFrame(loop);
+    const interval = clickBursts.length > 0 ? 16 : (document.hasFocus() ? 21 : 48);
+    if (lastDraw && now - lastDraw < interval) return;
+    const dt = lastDraw ? Math.min(0.06, (now - lastDraw) / 1000) : 0.033;
+    lastDraw = now;
+    if (needsResize) doResize();
+
+    const asleep = !!(heroCard && heroCard.classList.contains('is-asleep'));
+    const tempo = asleep ? 0.45 : heroRunning ? 1 : 0.68;
+    const sdt = dt * tempo;
+    time += sdt;
+    energy *= Math.exp(-dt * 1.5);
+    hoverEnergy += ((ptr.inHero ? 1 : 0) - hoverEnergy) * (1 - Math.exp(-dt * 3.5));
+    const k = 1 - Math.exp(-dt * 3);
+    ptr.sx += (ptr.tsx - ptr.sx) * k;
+    ptr.sy += (ptr.tsy - ptr.sy) * k;
+    ptr.hx += ((ptr.inHero ? ptr.thx : 0.5) - ptr.hx) * k;
+    ptr.hy += ((ptr.inHero ? ptr.thy : 0.5) - ptr.hy) * k;
+
+    const impl = IMPL[scene] || IMPL.violet;
+    if (stageCtx && stageW > 0 && stageH > 0 && stageState) paint(stageCtx, stageW, stageH, impl, stageState, frameInfo(sdt, false));
+    if (heroCtx && heroW > 0 && heroH > 0 && heroState && activePage === 'dash') paint(heroCtx, heroW, heroH, impl, heroState, frameInfo(sdt, true));
+    if (clickCtx && clickW > 0 && clickH > 0) {
+      if (clickBursts.length > 0) {
+        drawClickBursts(clickCtx, clickW, clickH, dt);
+        clickDirty = true;
+      } else if (clickDirty) {
+        clickCtx.clearRect(0, 0, clickW, clickH);
+        clickDirty = false;
+      }
+    }
+  }
+  function syncRunning() {
+    if (shouldRun()) {
+      if (!rafId) { lastDraw = 0; rafId = requestAnimationFrame(loop); }
+    } else {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      clearAll();
+    }
+  }
+  function sortByDepth(st) {
+    for (const key of Object.keys(st)) {
+      const arr = st[key];
+      if (Array.isArray(arr) && arr.length && typeof arr[0].z === 'number') arr.sort((a, b) => a.z - b.z);
+    }
+  }
+  function setScene(next, hex, light, burst = false) {
+    ensureEls();
+    const nextScene = IMPL[next] ? next : 'violet';
+    const sceneChanged = nextScene !== scene || !stageState;
+    scene = nextScene;
+    seedHex = /^#[0-9a-f]{6}$/i.test(hex || '') ? hex : '#7c5dff';
+    isLight = !!light;
+    pal = buildPalette();
+    if (sceneChanged) {
+      stageState = IMPL[scene].init(false);
+      heroState = IMPL[scene].init(true);
+      sortByDepth(stageState);
+      sortByDepth(heroState);
+    }
+    if (burst) energy = 1;
+    needsResize = true;
+    syncRunning();
+  }
+  function resize() {
+    needsResize = true;
+    if (!rafId) doResize();
+  }
+  function burstAt(x, y) {
+    if (!shouldRun()) return;
+    ensureEls();
+    if (needsResize || !clickW) doResize();
+    if (!clickCtx || clickW <= 0 || clickH <= 0) return;
+    if (clickBursts.length >= MAX_CLICKS) clickBursts.shift();
+    clickBursts.push(makeClickBurst(scene || 'violet', x, y, { ...pal }, isLight));
+    clickDirty = true;
+    syncRunning();
+  }
+
+  return { setScene, resize, syncRunning, burstAt };
+})();
 
 function activeSeedHex() {
   if (seedChoice === 'system') return systemAccentHex || '#6669cc';
@@ -163,6 +1313,11 @@ function applyMaterialPalette(syncImmediate = false) {
   document.body.classList.toggle('pure-black', dark && pureBlack);
   document.body.classList.toggle('compact', compactMode);
   document.body.classList.toggle('ambient-off', !ambientMotion);
+
+  const ambientScene = resolveAmbientScene(seedChoice, seed);
+  document.body.dataset.ambientScene = ambientScene;
+  setText('ambient-scene-chip', AMBIENT_SCENE_META[ambientScene]?.label || '星云极光');
+  ambientEngine.setScene(ambientScene, seed, !dark, !document.body.classList.contains('no-trans'));
 
   const META = {
     auto: ['brightness_auto', '跟随系统'],
@@ -498,7 +1653,12 @@ function applyFeatureVisibility(features, ttsUp = false) {
 /* ==================== Status Renderer ==================== */
 let heroRunning = false;
 let heroBusy = false;
+let bridgeUp = false;
+let dshUp = false;
+let slUp = false;
 let comfyUp = false;
+let currentDshPort = 3080;
+let dshOpenMode = localStorage.getItem('jx-dsh-open') === 'web' ? 'web' : 'app';
 let prevBeatAgoSec = null;
 let demoToggleOverride = params.get('state') === 'stopped' ? false : null;
 
@@ -572,9 +1732,12 @@ function updatePortLabels(ports, appName, companionName) {
   const bPort = p.bridge || 3100;
   const dPort = p.dsh || 3080;
   const slPort = p.snowluma || 3000;
-  if ($('port-bridge-sub')) $('port-bridge-sub').innerHTML = `127.0.0.1:${bPort} · 控制台 <span class="ms inline-ms">open_in_new</span>`;
-  if ($('port-dsh-sub')) $('port-dsh-sub').innerHTML = `127.0.0.1:${dPort} · Web GUI <span class="ms inline-ms">open_in_new</span>`;
-  if ($('port-sl-sub')) $('port-sl-sub').innerHTML = `127.0.0.1:${slPort} · QQ 网关 <span class="ms inline-ms">open_in_new</span>`;
+  currentDshPort = dPort;
+  setText('port-bridge-num', String(bPort));
+  setText('port-dsh-num', String(dPort));
+  setText('port-sl-num', String(slPort));
+  setText('dsh-open-desc', `点击 DSH 卡片或快速入口时，选择拉起桌面应用还是浏览器网页版（127.0.0.1:${dPort}）`);
+  syncDshOpenMode();
 
   if (appName) {
     setText('doc-title', appName);
@@ -728,34 +1891,14 @@ function render(s) {
   }
 
   // Service Nodes
-  setText('m-bridge', upBridge ? '在线' : '离线');
-  setDot($('m-dot-bridge'), upBridge ? 'green' : 'red');
-  if ($('node-bridge')) $('node-bridge').classList.toggle('node-online', upBridge);
-
-  const dshUp = !!s.dsh?.up;
-  setText('m-dsh', dshUp ? '在线' : '离线');
-  setDot($('m-dot-dsh'), dshUp ? 'green' : 'red');
-  if ($('node-dsh')) $('node-dsh').classList.toggle('node-online', dshUp);
-
-  const slUp = !!s.snowluma?.up;
-  setText('m-sl', slUp ? '在线' : '离线');
-  setDot($('m-dot-sl'), slUp ? 'green' : 'red');
-  if ($('node-sl')) $('node-sl').classList.toggle('node-online', slUp);
-
+  bridgeUp = upBridge;
+  dshUp = !!s.dsh?.up;
+  slUp = !!s.snowluma?.up;
+  syncServiceNodeUI('bridge');
+  syncServiceNodeUI('dsh');
+  syncServiceNodeUI('sl');
   if (effFeatures.comfyui) {
-    setText('m-comfy', pendingOps.has('comfyStart') ? '启动中…' : pendingOps.has('comfyStop') ? '停止中…' : (comfyUp ? '运行中' : '已休眠'));
-    const comfyDot = $('m-dot-comfy');
-    if (pendingOps.has('comfyStart') || pendingOps.has('comfyStop')) {
-      if (comfyDot) comfyDot.className = 'dot dot-warn pulse';
-    } else {
-      setDot(comfyDot, comfyUp ? 'green' : 'gray');
-    }
-    if ($('comfy-card')) {
-      $('comfy-card').classList.toggle('node-online', comfyUp);
-      $('comfy-card').classList.toggle('node-busy', comfyUp && qCount > 0);
-    }
-    setText('comfy-sub', `队列 ${qCount}`);
-    if ($('comfy-switch')) $('comfy-switch').classList.toggle('on', comfyUp);
+    syncServiceNodeUI('comfy', qCount);
   } else if ($('comfy-card')) {
     $('comfy-card').classList.remove('node-online', 'node-busy');
   }
@@ -847,6 +1990,9 @@ function switchPage(page) {
   }
   if (page === 'theme') {
     syncSegThumb('theme-seg', true);
+  }
+  if (page === 'dash') {
+    requestAnimationFrame(() => ambientEngine.resize());
   }
   if (page === 'settings') {
     ['mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => syncSegThumb(id, true));
@@ -1051,7 +2197,7 @@ function renderConfig(cfg, rep, demoFeatures) {
   currentReport = rep || currentReport;
 
   const textFields = [
-    'bridgeDir', 'dshHome', 'snowlumaDir', 'qqExe', 'nodeExe',
+    'bridgeDir', 'dshHome', 'dshDesktopExe', 'snowlumaDir', 'qqExe', 'nodeExe',
     'backupScript', 'ownerQQ', 'companionName', 'appName', 'guardianTaskName'
   ];
   for (const key of textFields) {
@@ -1072,7 +2218,7 @@ function renderConfig(cfg, rep, demoFeatures) {
   setModSeg('mod-backup', f.backup || 'auto');
 
   const fields = rep?.fields || {};
-  for (const fk of ['bridgeDir', 'dshHome', 'snowlumaDir', 'qqExe', 'nodeExe', 'backupScript', 'ownerQQ']) {
+  for (const fk of ['bridgeDir', 'dshHome', 'dshDesktopExe', 'snowlumaDir', 'qqExe', 'nodeExe', 'backupScript', 'ownerQQ']) {
     const badge = $('badge-' + fk);
     const info = fields[fk];
     if (!badge) continue;
@@ -1130,6 +2276,7 @@ function collectConfigFromForm() {
     companionName: ($('cfg-companionName')?.value || '').trim() || 'AI 伙伴',
     bridgeDir: ($('cfg-bridgeDir')?.value || '').trim(),
     dshHome: ($('cfg-dshHome')?.value || '').trim(),
+    dshDesktopExe: ($('cfg-dshDesktopExe')?.value || '').trim(),
     snowlumaDir: ($('cfg-snowlumaDir')?.value || '').trim(),
     qqExe: ($('cfg-qqExe')?.value || '').trim(),
     nodeExe: ($('cfg-nodeExe')?.value || '').trim(),
@@ -1212,12 +2359,51 @@ const OP_META = {
   restartAll: { idle: '重启全部服务', loading: '重启中…', toastTitle: '正在重启全部服务', hero: true },
   stopAll: { idle: '停止全部服务', loading: '停止中…', toastTitle: '正在停止全部服务', hero: true },
   restartBridge: { idle: '仅重启桥接', loading: '重启中…', toastTitle: '正在重启桥接', hero: false },
+  bridgeStart: { idle: '启动桥接', loading: '启动中…', toastTitle: '正在启动桥接核心', hero: false },
+  bridgeStop: { idle: '停止桥接', loading: '停止中…', toastTitle: '正在停止桥接核心', hero: false },
+  dshStart: { idle: '启动 DSH', loading: '启动中…', toastTitle: '正在启动 DSH 桌面端', hero: false },
+  dshStop: { idle: '停止 DSH', loading: '停止中…', toastTitle: '正在关闭 DSH 桌面端', hero: false },
+  slStart: { idle: '启动 SnowLuma', loading: '启动中…', toastTitle: '正在启动 SnowLuma', hero: false },
+  slStop: { idle: '停止 SnowLuma', loading: '停止中…', toastTitle: '正在停止 SnowLuma', hero: false },
   comfyStart: { idle: '启动 ComfyUI', loading: '启动中…', toastTitle: '正在启动 ComfyUI', hero: false },
   comfyStop: { idle: '停止 ComfyUI', loading: '停止中…', toastTitle: '正在停止 ComfyUI', hero: false },
   backup: { idle: '立即备份', loading: '备份中…', toastTitle: '正在备份数据', hero: false },
 };
 const pendingOps = new Map();
 let opTickTimer = null;
+let lastComfyQueue = 0;
+
+function syncServiceNodeUI(kind, qCount = lastComfyQueue) {
+  if (kind === 'comfy') lastComfyQueue = qCount;
+  const spec = {
+    bridge: { cardId: 'node-bridge', swId: 'bridge-switch', dotId: 'm-dot-bridge', txtId: 'm-bridge', startOp: 'bridgeStart', stopOp: 'bridgeStop', up: bridgeUp, onText: '在线', offText: '离线', offDot: 'red' },
+    dsh:    { cardId: 'node-dsh',    swId: 'dsh-switch',    dotId: 'm-dot-dsh',    txtId: 'm-dsh',    startOp: 'dshStart',    stopOp: 'dshStop',    up: dshUp,    onText: '在线', offText: '离线', offDot: 'red' },
+    sl:     { cardId: 'node-sl',     swId: 'sl-switch',     dotId: 'm-dot-sl',     txtId: 'm-sl',     startOp: 'slStart',     stopOp: 'slStop',     up: slUp,     onText: '在线', offText: '离线', offDot: 'red' },
+    comfy:  { cardId: 'comfy-card',  swId: 'comfy-switch',  dotId: 'm-dot-comfy',  txtId: 'm-comfy',  startOp: 'comfyStart',  stopOp: 'comfyStop',  up: comfyUp,  onText: '运行中', offText: '已休眠', offDot: 'gray' },
+  }[kind];
+  if (!spec) return;
+  const starting = pendingOps.has(spec.startOp);
+  const stopping = pendingOps.has(spec.stopOp);
+  const busy = starting || stopping;
+  const card = $(spec.cardId);
+  const sw = $(spec.swId);
+  const dot = $(spec.dotId);
+
+  setText(spec.txtId, starting ? '启动中…' : stopping ? '停止中…' : (spec.up ? spec.onText : spec.offText));
+  if (dot) {
+    if (busy) dot.className = 'dot dot-warn pulse';
+    else setDot(dot, spec.up ? 'green' : spec.offDot);
+  }
+  if (card) {
+    card.classList.toggle('node-online', spec.up);
+    if (kind === 'comfy') card.classList.toggle('node-busy', spec.up && qCount > 0);
+  }
+  if (kind === 'comfy') setText('comfy-sub', `队列 ${qCount}`);
+  if (sw) {
+    sw.classList.toggle('on', spec.up);
+    sw.classList.toggle('is-busy', busy);
+  }
+}
 
 function formatActionText(raw) {
   const txt = String(raw || '').trim();
@@ -1285,16 +2471,10 @@ function setActionPending(act, on) {
     }
   });
 
-  if (act === 'comfyStart' || act === 'comfyStop') {
-    const comfyDot = $('m-dot-comfy');
-    if (on) {
-      setText('m-comfy', act === 'comfyStart' ? '启动中…' : '停止中…');
-      if (comfyDot) comfyDot.className = 'dot dot-warn pulse';
-    } else {
-      setText('m-comfy', comfyUp ? '运行中' : '已休眠');
-      setDot(comfyDot, comfyUp ? 'green' : 'gray');
-    }
-  }
+  if (act === 'bridgeStart' || act === 'bridgeStop') syncServiceNodeUI('bridge');
+  else if (act === 'dshStart' || act === 'dshStop') syncServiceNodeUI('dsh');
+  else if (act === 'slStart' || act === 'slStop') syncServiceNodeUI('sl');
+  else if (act === 'comfyStart' || act === 'comfyStop') syncServiceNodeUI('comfy');
 }
 
 function startOpPending(act) {
@@ -1304,8 +2484,15 @@ function startOpPending(act) {
     renderPendingPills();
     return true;
   }
-  if (act === 'comfyStart' && pendingOps.has('comfyStop')) return true;
-  if (act === 'comfyStop' && pendingOps.has('comfyStart')) return true;
+  const pairs = [
+    ['comfyStart', 'comfyStop'],
+    ['bridgeStart', 'bridgeStop'],
+    ['dshStart', 'dshStop'],
+    ['slStart', 'slStop'],
+  ];
+  for (const [a, b] of pairs) {
+    if ((act === a && pendingOps.has(b)) || (act === b && pendingOps.has(a))) return true;
+  }
   setActionPending(act, true);
   if (!opTickTimer) opTickTimer = setInterval(renderPendingPills, 1000);
   return false;
@@ -1333,7 +2520,7 @@ function finishOpPending(act, text) {
 }
 
 let demoProgTimers = [];
-function runDemoProgress(targetRunning, title, action = 'restartAll') {
+function runDemoProgress(targetRunning, title, action = 'restartAll', extra = {}) {
   demoProgTimers.forEach(clearTimeout);
   demoProgTimers = [];
   startOpPending(action);
@@ -1341,8 +2528,20 @@ function runDemoProgress(targetRunning, title, action = 'restartAll') {
     if (action === 'comfyStart' || action === 'comfyStop') {
       DEMO_STATUS.comfy.up = targetRunning;
       DEMO_STATUS.comfy.vramUsedGB = targetRunning ? 2.6 : null;
+    } else if (action === 'bridgeStart' || action === 'bridgeStop') {
+      demoToggleOverride = targetRunning;
+      DEMO_STATUS.bridge.up = targetRunning;
+      DEMO_STATUS.bridgeStartMs = targetRunning ? Date.now() - (5 * 3600 + 15 * 60 + 18) * 1000 : null;
+    } else if (action === 'dshStart' || action === 'dshStop') {
+      DEMO_STATUS.dsh.up = targetRunning;
+    } else if (action === 'slStart' || action === 'slStop') {
+      DEMO_STATUS.snowluma.up = targetRunning;
     } else if (action === 'restartAll' || action === 'stopAll') {
       demoToggleOverride = targetRunning;
+      DEMO_STATUS.bridge.up = targetRunning;
+      DEMO_STATUS.snowluma.up = targetRunning;
+      if (action === 'restartAll') DEMO_STATUS.dsh.up = true;
+      else if (extra.closeDsh) DEMO_STATUS.dsh.up = false;
       DEMO_STATUS.bridgeStartMs = targetRunning ? Date.now() - (5 * 3600 + 15 * 60 + 18) * 1000 : null;
     }
     finishOpPending(action, `测试版：已完成${title}`);
@@ -1350,10 +2549,74 @@ function runDemoProgress(targetRunning, title, action = 'restartAll') {
   }, 2200));
 }
 
+function syncDshOpenMode() {
+  const isWeb = dshOpenMode === 'web';
+  document.querySelectorAll('[data-dsh-open]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.dshOpen === dshOpenMode);
+  });
+  setText('about-open-dsh-lbl', isWeb ? '打开 DSH Web GUI' : '打开 DSH 桌面端');
+  if ($('node-dsh')) $('node-dsh').title = isWeb ? `打开 DSH 网页控制台 (127.0.0.1:${currentDshPort})` : '打开 DSH 桌面端';
+}
+
+document.querySelectorAll('[data-dsh-open]').forEach((b) => {
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = b.dataset.dshOpen === 'web' ? 'web' : 'app';
+    dshOpenMode = next;
+    localStorage.setItem('jx-dsh-open', next);
+    syncDshOpenMode();
+    toast(next === 'web' ? '已设为打开 DSH 网页版' : '已设为打开 DSH 桌面应用');
+  });
+});
+
+function openStopModal() {
+  const bd = $('stop-modal-backdrop');
+  if (!bd) { executeStopAll(false); return; }
+  bd.hidden = false;
+  bd.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => bd.classList.add('open'));
+}
+function closeStopModal() {
+  const bd = $('stop-modal-backdrop');
+  if (!bd) return;
+  bd.classList.remove('open');
+  bd.setAttribute('aria-hidden', 'true');
+  setTimeout(() => { if (!bd.classList.contains('open')) bd.hidden = true; }, 220);
+}
+function executeStopAll(closeDsh) {
+  closeStopModal();
+  if (DEMO) {
+    runDemoProgress(false, closeDsh ? '模拟停止服务与 DSH' : '模拟停止服务', 'stopAll', { closeDsh: !!closeDsh });
+    return;
+  }
+  if (startOpPending('stopAll')) return;
+  post({ action: 'stopAll', closeDsh: !!closeDsh });
+}
+function requestStopAll() {
+  if (pendingOps.has('stopAll') || pendingOps.has('restartAll')) {
+    renderPendingPills();
+    return;
+  }
+  if (dshUp) openStopModal();
+  else executeStopAll(false);
+}
+
+$('stop-modal-cancel')?.addEventListener('click', closeStopModal);
+$('stop-modal-keep')?.addEventListener('click', () => executeStopAll(false));
+$('stop-modal-close-dsh')?.addEventListener('click', () => executeStopAll(true));
+$('stop-modal-backdrop')?.addEventListener('click', (e) => {
+  if (e.target === $('stop-modal-backdrop')) closeStopModal();
+});
+
 document.querySelectorAll('[data-act]').forEach((b) => {
-  b.addEventListener('click', () => {
+  b.addEventListener('click', (e) => {
+    if (e.target.closest?.('.md-switch, .m3e-group')) return;
     const act = b.dataset.act;
     if (!act) return;
+    if (act === 'stopAll') {
+      requestStopAll();
+      return;
+    }
     if (DEMO) {
       if (['min', 'max', 'close', 'refresh'].includes(act)) {
         if (act === 'refresh') {
@@ -1372,7 +2635,6 @@ document.querySelectorAll('[data-act]').forEach((b) => {
         return;
       }
       if (act === 'restartAll') { runDemoProgress(true, '模拟重启服务', 'restartAll'); return; }
-      if (act === 'stopAll') { runDemoProgress(false, '模拟停止服务', 'stopAll'); return; }
       if (act === 'restartBridge') { runDemoProgress(true, '模拟重启桥接', 'restartBridge'); return; }
       if (act === 'backup') { runDemoProgress(true, '模拟备份数据', 'backup'); return; }
       if (act === 'comfyStart' || act === 'comfyStop') {
@@ -1384,15 +2646,40 @@ document.querySelectorAll('[data-act]').forEach((b) => {
         toast('测试版：已刷新模拟日志');
         return;
       }
+      if (act === 'openDsh') {
+        toast(dshOpenMode === 'web' ? '测试版：将打开 DSH 网页版' : '测试版：将打开 DSH 桌面应用');
+        return;
+      }
       toast('测试版：仅演示界面交互，未执行真实功能');
       return;
     }
     if (!HAS_HOST && act === 'log') { renderLogs(DEMO_LOG_TEXT); toast('已刷新演示日志'); return; }
     if (!HAS_HOST && act === 'refresh') { toast('已刷新状态'); return; }
     if (OP_META[act] && startOpPending(act)) return;
+    if (act === 'openDsh') {
+      post({ action: 'openDsh', target: dshOpenMode });
+      return;
+    }
     post({ action: act });
   });
 });
+
+function bindNodeSwitch(swId, getUp, startAct, stopAct, startTitle, stopTitle) {
+  $(swId)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isUp = getUp();
+    const act = isUp ? stopAct : startAct;
+    if (DEMO) {
+      runDemoProgress(!isUp, isUp ? stopTitle : startTitle, act);
+      return;
+    }
+    if (startOpPending(act)) return;
+    post({ action: act });
+  });
+}
+bindNodeSwitch('bridge-switch', () => bridgeUp, 'bridgeStart', 'bridgeStop', '启动桥接核心', '停止桥接核心');
+bindNodeSwitch('dsh-switch', () => dshUp, 'dshStart', 'dshStop', '启动 DSH 桌面端', '关闭 DSH 桌面端');
+bindNodeSwitch('sl-switch', () => slUp, 'slStart', 'slStop', '启动 SnowLuma', '停止 SnowLuma');
 
 $('btn-refresh')?.addEventListener('click', () => {
   const b = $('btn-refresh');
@@ -1428,17 +2715,22 @@ $('comfy-card')?.addEventListener('click', () => {
 
 $('hero-toggle')?.addEventListener('click', () => {
   if (heroBusy) return;
-  if (DEMO) {
-    const next = !(demoToggleOverride !== null ? demoToggleOverride : heroRunning);
-    demoToggleOverride = next;
-    DEMO_STATUS.bridgeStartMs = next ? Date.now() - (5 * 3600 + 15 * 60 + 18) * 1000 : null;
-    render(DEMO_STATUS);
-    toast(next ? '测试版：已启动花瓣波浪动效' : '测试版：已切换回停止态');
+  if (heroRunning) {
+    requestStopAll();
     return;
   }
-  const act = heroRunning ? 'stopAll' : 'restartAll';
-  if (startOpPending(act)) return;
-  post({ action: act });
+  if (DEMO) {
+    demoToggleOverride = true;
+    DEMO_STATUS.bridge.up = true;
+    DEMO_STATUS.snowluma.up = true;
+    DEMO_STATUS.dsh.up = true;
+    DEMO_STATUS.bridgeStartMs = Date.now() - (5 * 3600 + 15 * 60 + 18) * 1000;
+    render(DEMO_STATUS);
+    toast('测试版：已启动花瓣波浪动效');
+    return;
+  }
+  if (startOpPending('restartAll')) return;
+  post({ action: 'restartAll' });
 });
 
 /* ==================== Theme & Settings Bindings ==================== */
@@ -1453,10 +2745,14 @@ document.querySelectorAll('#theme-seg .seg').forEach((b) => {
 });
 
 document.querySelectorAll('#swatch-grid .swatch-card[data-seed]').forEach((c) => {
-  c.addEventListener('click', () => {
+  c.addEventListener('click', (e) => {
+    const r = c.getBoundingClientRect();
+    const cx = e.clientX || (r.left + r.width / 2);
+    const cy = e.clientY || (r.top + r.height / 2);
     seedChoice = c.dataset.seed;
     localStorage.setItem('jx-seed', seedChoice);
     runViewRipple(c, applyMaterialPalette);
+    setTimeout(() => ambientEngine.burstAt(cx, cy), 45);
   });
 });
 
@@ -1488,7 +2784,8 @@ $('opt-ambient')?.addEventListener('click', () => {
   ambientMotion = !ambientMotion;
   localStorage.setItem('jx-ambient', ambientMotion ? '1' : '0');
   applyMaterialPalette();
-  toast(ambientMotion ? '已开启环境生命动效' : '已切换为安静静态模式');
+  ambientEngine.syncRunning();
+  toast(ambientMotion ? '已开启主题环境动效' : '已切换为安静静态模式');
 });
 
 let appVersion = '1.3.0';
@@ -1655,8 +2952,15 @@ window.chrome?.webview?.addEventListener('message', (e) => {
 
 /* ==================== MD3 Ink Ripple & Edge Resize ==================== */
 document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const m = 6;
+  const onEdge = e.clientX <= m || e.clientX >= window.innerWidth - m || e.clientY >= window.innerHeight - m || (!e.target.closest?.('.titlebar, .rail-head') && e.clientY <= m);
+  if (!onEdge && !e.target.closest?.('#swatch-grid .swatch-card[data-seed]')) {
+    ambientEngine.burstAt(e.clientX, e.clientY);
+  }
+  if (e.target.closest?.('.md-switch, .m3e-group')) return;
   const host = e.target.closest?.('.act-btn, .pill-btn, .card.clickable, .rail-btn, .swatch-card');
-  if (!host || e.button !== 0) return;
+  if (!host) return;
   const r = host.getBoundingClientRect();
   const sz = Math.max(r.width, r.height);
   const ink = document.createElement('span');
@@ -1703,9 +3007,13 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     post({ action: 'refresh' });
     toast('已刷新状态');
-  } else if (e.key === 'Escape' && $('log-search') === document.activeElement) {
-    $('log-search').value = '';
-    renderLogs(rawLogText);
+  } else if (e.key === 'Escape') {
+    if ($('stop-modal-backdrop')?.classList.contains('open')) {
+      closeStopModal();
+    } else if ($('log-search') === document.activeElement) {
+      $('log-search').value = '';
+      renderLogs(rawLogText);
+    }
   }
 });
 
@@ -1753,6 +3061,7 @@ const DEMO_CONFIG = {
   companionName: 'AI 伙伴',
   bridgeDir: 'D:\\AI_Companion\\qq-bridge',
   dshHome: 'C:\\Users\\Demo\\AppData\\Roaming\\dsh-launcher\\dsh-packs\\default',
+  dshDesktopExe: '',
   snowlumaDir: 'D:\\AI_Companion\\SnowLuma',
   qqExe: 'C:\\Program Files\\Tencent\\QQNT\\QQ.exe',
   nodeExe: 'C:\\Program Files\\nodejs\\node.exe',
@@ -1771,6 +3080,7 @@ const DEMO_REPORT = {
   fields: {
     bridgeDir: { found: true, source: 'process' },
     dshHome: { found: true, source: 'env' },
+    dshDesktopExe: { found: false, source: 'missing' },
     snowlumaDir: { found: true, source: 'bridge-config' },
     qqExe: { found: true, source: 'registry' },
     nodeExe: { found: true, source: 'env' },
@@ -1810,19 +3120,26 @@ if (typeof ResizeObserver !== 'undefined') {
     const el = $(id);
     if (el) segRO.observe(el);
   });
+  const stageRO = new ResizeObserver(() => ambientEngine.resize());
+  const wsEl = document.querySelector('.workspace');
+  const hcEl = $('hero-card');
+  if (wsEl) stageRO.observe(wsEl);
+  if (hcEl) stageRO.observe(hcEl);
 }
 window.addEventListener('resize', () => {
   syncRailIndicator();
   if (activePage === 'log') syncSegThumb('log-filters', true);
   if (activePage === 'theme') syncSegThumb('theme-seg', true);
   if (activePage === 'settings') ['mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => syncSegThumb(id, true));
+  ambientEngine.resize();
 });
-let hostHidden = false;
 function syncAnimVisibility() {
   document.body.classList.toggle('anim-paused', !!document.hidden || hostHidden);
+  ambientEngine.syncRunning();
 }
 document.addEventListener('visibilitychange', syncAnimVisibility);
 syncAnimVisibility();
+syncDshOpenMode();
 
 function scheduleWhaleBlink() {
   const delay = 5200 + Math.random() * 2400;

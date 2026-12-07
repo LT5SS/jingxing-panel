@@ -631,7 +631,231 @@ internal static class Actions
         catch { return false; }
     }
 
-    public static string StopAll(Action<string, int> report)
+    private static void EnableGuardianTaskOnly()
+    {
+        var task = SafeTaskName(ConfigStore.Current.GuardianTaskName);
+        if (string.IsNullOrEmpty(task)) return;
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo("schtasks", $"/change /tn \"{task}\" /enable")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+            proc?.WaitForExit(5000);
+        }
+        catch { }
+    }
+
+    private static ProcessStartInfo BuildDshDesktopStartInfo(AppConfig cfg)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = cfg.DshDesktopExe,
+            WorkingDirectory = Path.GetDirectoryName(cfg.DshDesktopExe) ?? "",
+            UseShellExecute = false,
+        };
+        if (!string.IsNullOrWhiteSpace(cfg.DshHome))
+            psi.Environment["DSH_HOME"] = cfg.DshHome;
+        return psi;
+    }
+
+    public static string OpenDshDesktopOrWeb()
+    {
+        var cfg = ConfigStore.Current;
+        if (!string.IsNullOrWhiteSpace(cfg.DshDesktopExe) && File.Exists(cfg.DshDesktopExe))
+        {
+            try
+            {
+                Process.Start(BuildDshDesktopStartInfo(cfg));
+                return "已打开 DSH 桌面端";
+            }
+            catch (Exception ex) { return "打开 DSH 桌面端失败：" + ex.Message; }
+        }
+        OpenUrl($"http://127.0.0.1:{cfg.Ports.Dsh}");
+        return "未配置 DSH 桌面端路径，已改用网页版打开";
+    }
+
+    public static string EnsureDshDesktop(Action<string, int> report, int timeoutMs = 30000)
+    {
+        var cfg = ConfigStore.Current;
+        if (Probe.Tcp(cfg.Ports.Dsh, 350)) return "DSH 已在运行";
+        if (string.IsNullOrWhiteSpace(cfg.DshDesktopExe) || !File.Exists(cfg.DshDesktopExe))
+            return "DSH 未运行且未配置桌面端路径（跳过）";
+        try
+        {
+            Process.Start(BuildDshDesktopStartInfo(cfg));
+        }
+        catch (Exception ex) { return "启动 DSH 桌面端失败：" + ex.Message; }
+
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (Probe.TcpAsync(cfg.Ports.Dsh, 400).GetAwaiter().GetResult()) return "DSH 桌面端已就绪";
+            report("等待 DSH 桌面端就绪…", 18);
+            Thread.Sleep(800);
+        }
+        return $"DSH 桌面端已启动（{cfg.Ports.Dsh} 端口仍未连通）";
+    }
+
+    public static string StartDshWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        report("正在检查 DSH 状态…", 10);
+        if (Probe.TcpAsync(cfg.Ports.Dsh, 400).GetAwaiter().GetResult())
+        {
+            report("DSH 已在运行", 100);
+            return "DSH 本来就开着";
+        }
+        if (string.IsNullOrWhiteSpace(cfg.DshDesktopExe) || !File.Exists(cfg.DshDesktopExe))
+        {
+            report("未配置路径", 100);
+            return "未配置 DSH 桌面端路径，请在「环境」页设置 DeepSeek Harness.exe";
+        }
+        try
+        {
+            Process.Start(BuildDshDesktopStartInfo(cfg));
+        }
+        catch (Exception ex)
+        {
+            report("启动失败", 100);
+            return "启动 DSH 桌面端失败：" + ex.Message;
+        }
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 30000)
+        {
+            if (Probe.TcpAsync(cfg.Ports.Dsh, 400).GetAwaiter().GetResult())
+            {
+                Probe.ResetCache();
+                report("DSH 桌面端已就绪", 100);
+                return "DSH 桌面端已启动并就绪";
+            }
+            var pct = Math.Min(92, 20 + (int)(sw.ElapsedMilliseconds * 72 / 30000));
+            report("正在拉起 DSH 桌面端…", pct);
+            Thread.Sleep(800);
+        }
+        Probe.ResetCache();
+        report("DSH 已启动", 100);
+        return "DSH 已启动，端口仍在初始化…";
+    }
+
+    public static bool StopDsh()
+    {
+        var cfg = ConfigStore.Current;
+        bool stopped = false;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "DeepSeek Harness" };
+        if (!string.IsNullOrWhiteSpace(cfg.DshDesktopExe))
+        {
+            var n = Path.GetFileNameWithoutExtension(cfg.DshDesktopExe);
+            if (!string.IsNullOrWhiteSpace(n)) names.Add(n);
+        }
+
+        foreach (var procName in names)
+        {
+            try
+            {
+                var procs = Process.GetProcessesByName(procName);
+                if (procs.Length == 0) continue;
+                stopped = true;
+                foreach (var p in procs)
+                {
+                    try { if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow(); } catch { }
+                }
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 1500)
+                {
+                    if (Process.GetProcessesByName(procName).Length == 0) break;
+                    Thread.Sleep(200);
+                }
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try { p.Kill(true); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        if (KillByPort(cfg.Ports.Dsh)) stopped = true;
+        return stopped;
+    }
+
+    public static string StopDshWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        report("正在关闭 DSH 桌面端…", 35);
+        var stopped = StopDsh();
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 8000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Dsh, 350).GetAwaiter().GetResult()) break;
+            report($"等待 {cfg.Ports.Dsh} 端口释放…", Math.Min(90, 50 + (int)(sw.ElapsedMilliseconds / 150)));
+            Thread.Sleep(400);
+        }
+        Probe.ResetCache();
+        report(stopped ? "DSH 桌面端已关闭" : "DSH 未在运行", 100);
+        return stopped ? "DSH 桌面端已关闭" : "DSH 本来就没开";
+    }
+
+    public static string StartBridgeWithProgress(Action<string, int> report)
+    {
+        EnableGuardianTaskOnly();
+        return RestartBridgeWithProgress(report);
+    }
+
+    public static string StopBridgeWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        if (!string.IsNullOrWhiteSpace(cfg.GuardianTaskName))
+        {
+            report("正在停用守护任务…", 20);
+            KillGuardian();
+        }
+        report("正在停止桥接核心…", 55);
+        var killed = KillByPort(cfg.Ports.Bridge);
+        try { if (!string.IsNullOrEmpty(cfg.StateDir)) File.Delete(Path.Combine(cfg.StateDir, "bridge.lock")); } catch { }
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 6000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Bridge, 350).GetAwaiter().GetResult()) break;
+            Thread.Sleep(350);
+        }
+        Probe.ResetCache();
+        report(killed ? "桥接核心已停止" : "桥接核心未在运行", 100);
+        return killed ? "桥接核心已停止" : "桥接核心本来就没跑";
+    }
+
+    public static string StartSnowlumaWithProgress(Action<string, int> report)
+    {
+        report("确保 QQ 在线…", 20);
+        var qq = EnsureQQ();
+        report("正在启动 SnowLuma…", 50);
+        var startMsg = RestartSnowluma();
+        report("等待 SnowLuma 就绪…", 75);
+        var waitMsg = WaitSnowlumaLogin(report);
+        Probe.ResetCache();
+        report("完成", 100);
+        return qq + "；" + startMsg + "；" + waitMsg;
+    }
+
+    public static string StopSnowlumaWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        if (!string.IsNullOrWhiteSpace(cfg.GuardianTaskName))
+        {
+            report("正在停用守护任务…", 20);
+            KillGuardian();
+        }
+        report("正在停止 SnowLuma…", 45);
+        var killed = KillByPort(cfg.Ports.Snowluma) || KillByPort(cfg.Ports.SnowlumaWeb);
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 6000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Snowluma, 350).GetAwaiter().GetResult()) break;
+            Thread.Sleep(350);
+        }
+        Probe.ResetCache();
+        report(killed ? "SnowLuma 已停止" : "SnowLuma 未在运行", 100);
+        return killed ? "SnowLuma 已停止" : "SnowLuma 本来就没跑";
+    }
+
+    public static string StopAll(Action<string, int> report, bool closeDsh = false)
     {
         var cfg = ConfigStore.Current;
         var sb = new StringBuilder();
@@ -643,6 +867,7 @@ internal static class Actions
         }
         report("停止桥接", 20);
         var b = KillByPort(cfg.Ports.Bridge);
+        try { if (!string.IsNullOrEmpty(cfg.StateDir)) File.Delete(Path.Combine(cfg.StateDir, "bridge.lock")); } catch { }
         sb.Append(b ? "桥接已停" : "桥接未运行");
         Thread.Sleep(600);
         report("停止 SnowLuma", 55);
@@ -651,9 +876,21 @@ internal static class Actions
         if (cfg.Features.Comfyui != "hide")
         {
             Thread.Sleep(500);
-            report("停止 ComfyUI", 85);
+            report("停止 ComfyUI", 80);
             var c = KillByPort(cfg.Ports.Comfyui);
             sb.Append("；").Append(c ? "ComfyUI 已停" : "ComfyUI 未运行");
+        }
+        if (closeDsh)
+        {
+            report("停止 DSH 桌面端", 90);
+            var d = StopDsh();
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 6000)
+            {
+                if (!Probe.TcpAsync(cfg.Ports.Dsh, 350).GetAwaiter().GetResult()) break;
+                Thread.Sleep(350);
+            }
+            sb.Append(d ? "；DSH 已停" : "；DSH 未运行");
         }
         Probe.ResetCache();
         report("全部服务已停止", 100);
@@ -696,7 +933,13 @@ internal static class Actions
             sb.Append(EnsureGuardian() ? "守护已就绪；" : "守护启动跳过；");
             Thread.Sleep(400);
         }
-        report("停止桥接", 12);
+        if (!Probe.Tcp(cfg.Ports.Dsh, 350) && !string.IsNullOrWhiteSpace(cfg.DshDesktopExe) && File.Exists(cfg.DshDesktopExe))
+        {
+            report("确保 DSH 桌面端", 12);
+            sb.Append(EnsureDshDesktop(report)).Append("；");
+            Thread.Sleep(300);
+        }
+        report("停止桥接", 20);
         KillByPort(cfg.Ports.Bridge);
         Thread.Sleep(600);
         report("停止 SnowLuma", 30);
@@ -1520,8 +1763,13 @@ internal sealed class MainForm : Form
 
     private void HandleWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        JsonNode msgNode;
         string action;
-        try { action = JsonNode.Parse(e.WebMessageAsJson)?["action"]?.ToString() ?? ""; }
+        try
+        {
+            msgNode = JsonNode.Parse(e.WebMessageAsJson);
+            action = msgNode?["action"]?.ToString() ?? "";
+        }
         catch { return; }
 
         if (DemoMode)
@@ -1566,12 +1814,20 @@ internal sealed class MainForm : Form
         {
             "restartBridge" => RunWithProgress(action, Actions.RestartBridgeWithProgress),
             "restartAll" => RunWithProgress(action, Actions.RestartAll2),
-            "stopAll" => RunWithProgress(action, Actions.StopAll),
+            "stopAll" => RunWithProgress(action, r => Actions.StopAll(r, msgNode?["closeDsh"]?.GetValue<bool>() ?? false)),
+            "bridgeStart" => RunWithProgress(action, Actions.StartBridgeWithProgress),
+            "bridgeStop" => RunWithProgress(action, Actions.StopBridgeWithProgress),
+            "dshStart" => RunWithProgress(action, Actions.StartDshWithProgress),
+            "dshStop" => RunWithProgress(action, Actions.StopDshWithProgress),
+            "slStart" => RunWithProgress(action, Actions.StartSnowlumaWithProgress),
+            "slStop" => RunWithProgress(action, Actions.StopSnowlumaWithProgress),
             "wake" => Actions.Wake(),
             "comfyStart" => RunWithProgress(action, Actions.ComfyStartWithProgress),
             "comfyStop" => RunWithProgress(action, Actions.ComfyStopWithProgress),
             "backup" => RunWithProgress(action, Actions.BackupWithProgress),
-            "openDsh" => Open($"http://127.0.0.1:{cfg.Ports.Dsh}", "已打开 DSH"),
+            "openDsh" => (msgNode?["target"]?.ToString() == "web")
+                ? Open($"http://127.0.0.1:{cfg.Ports.Dsh}", "已打开 DSH 网页控制台")
+                : Actions.OpenDshDesktopOrWeb(),
             "openBridge" => Open($"http://127.0.0.1:{cfg.Ports.Bridge}", "已打开桥接控制台"),
             "openSnowluma" => Open($"http://127.0.0.1:{cfg.Ports.SnowlumaWeb}", "已打开 SnowLuma 控制台"),
             "openFolder" => OpenFolder(cfg.BridgeDir),
@@ -1981,6 +2237,8 @@ internal static class Program
                 ["dshFound"] = rep.Fields["dshHome"].Found,
                 ["dshSource"] = rep.Fields["dshHome"].Source,
                 ["dshPackCandidates"] = rep.DshPackCandidates.Count,
+                ["dshDesktopFound"] = rep.Fields["dshDesktopExe"].Found,
+                ["dshDesktopSource"] = rep.Fields["dshDesktopExe"].Source,
                 ["snowlumaFound"] = rep.Fields["snowlumaDir"].Found,
                 ["snowlumaSource"] = rep.Fields["snowlumaDir"].Source,
                 ["qqFound"] = rep.Fields["qqExe"].Found,

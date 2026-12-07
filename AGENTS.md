@@ -59,14 +59,15 @@
 | `action` | 同步/异步 | 说明 |
 |---|---|---|
 | `refresh` | 同步 | 推送 `windowState`、`config`、`status` |
-| `restartAll` / `stopAll` / `restartBridge` | 异步 (`RunWithProgress`) | 启停全部服务或仅热重启桥接 |
+| `restartAll` / `stopAll` / `restartBridge` | 异步 (`RunWithProgress`) | 启停全部服务（`stopAll` 接收 `{ closeDsh }` 可选一并关闭 DSH 桌面端）或仅热重启桥接 |
+| `bridgeStart` / `bridgeStop` / `dshStart` / `dshStop` / `slStart` / `slStop` | 异步 (`RunWithProgress`) | 服务节点卡片右上角开关单独启停桥接核心、DSH 桌面端与 SnowLuma |
 | `comfyStart` / `comfyStop` | 异步 (`RunWithProgress`) | 通过桥接 `/api/socialV2/comfy` 启停 ComfyUI，并轮询端口等待就绪 |
 | `backup` | 异步 (`RunWithProgress`) | 执行 `cfg.BackupScript`（支持 `.js`/`.mjs`/`.ps1`/可执行文件）并等待完成 |
 | `wake` | 同步 HTTP | 调用桥接 `/api/socialV2/wake`，并用 `FormatBridgeJson` 转为中文短句 |
 | `log` | 同步读文件 | 读取 `auto-out.log` 或 `bridge.log` 末尾 200 行 |
 | `getConfig` / `redetectConfig` / `saveConfig` | 同步 | 环境页读取、重新嗅探、保存 `config.json` 并立即热生效 |
 | `browseFolder` / `browseFile` | 同步弹窗 | 打开系统文件/目录选择器并回发 `pickedPath` |
-| `openDsh` / `openBridge` / `openSnowluma` / `openFolder` | 同步 | 用默认浏览器或资源管理器打开 |
+| `openDsh` / `openBridge` / `openSnowluma` / `openFolder` | 同步 | 打开 DSH（`target: "app"` 拉起已配置的 `dshDesktopExe`，否则或 `"web"` 用浏览器打开控制台）、桥接、SnowLuma 或目录 |
 | `checkUpdate` / `applyUpdate` / `openReleases` | 异步 / 同步 | 检查 GitHub Releases 新版、下载校验自替换重启、打开 Releases 页面 |
 | `min` / `max` / `close` / `dragStart` / `resizeStart` / `theme` / `cycleTheme` / `railWidth` / `jsError` | 同步 | 窗口控制、标题栏暗亮色同步与前端错误日志 |
 

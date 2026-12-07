@@ -61,6 +61,7 @@
   </aside>
 
   <div class="workspace">
+    <canvas id="ambient-stage" class="ambient-stage" aria-hidden="true"></canvas>
     <header class="titlebar">
       <div class="tb-left">
         <h1 class="tb-page-title" id="page-title">仪表盘</h1>
@@ -113,11 +114,7 @@
                 </svg>
               </div>
             </div>
-            <div class="hero-bubbles" aria-hidden="true">
-              <i style="--x:20%;--sz:5px;--dur:11s;--delay:0s;--drift:6px"></i>
-              <i style="--x:55%;--sz:6px;--dur:12.5s;--delay:-4s;--drift:-7px"></i>
-              <i style="--x:84%;--sz:5px;--dur:11.8s;--delay:-7.5s;--drift:5px"></i>
-            </div>
+            <canvas id="hero-fx-canvas" class="hero-fx-canvas" aria-hidden="true"></canvas>
             <div class="hero-main">
               <div class="hero-left">
                 <div class="hero-status-row">
@@ -226,28 +223,35 @@
           <article class="card node clickable col-3" id="node-bridge" data-act="openBridge" title="打开桥接控制台">
             <div class="node-top">
               <span class="node-ico"><span class="ms">hub</span></span>
-              <span class="node-badge"><i id="m-dot-bridge" class="dot dot-gray"></i><span id="m-bridge">—</span></span>
+              <span class="md-switch" id="bridge-switch" role="switch" aria-label="桥接核心开关" title="点击启停桥接核心"><i></i></span>
             </div>
             <div class="node-title">桥接核心</div>
-            <div class="node-sub" id="port-bridge-sub">127.0.0.1:3100 · 控制台 <span class="ms inline-ms">open_in_new</span></div>
+            <div class="node-sub" id="port-bridge-sub"><i id="m-dot-bridge" class="dot dot-gray"></i> <span id="m-bridge">—</span> · <span id="port-bridge-num">3100</span> 控制台 <span class="ms inline-ms">open_in_new</span></div>
           </article>
 
-          <article class="card node clickable col-3" id="node-dsh" data-act="openDsh" title="打开 DSH 网页控制台">
+          <article class="card node clickable col-3" id="node-dsh" data-act="openDsh" title="打开 DSH 桌面端">
             <div class="node-top">
               <span class="node-ico"><span class="ms">terminal</span></span>
-              <span class="node-badge"><i id="m-dot-dsh" class="dot dot-gray"></i><span id="m-dsh">—</span></span>
+              <span class="md-switch" id="dsh-switch" role="switch" aria-label="DSH 开关" title="点击启停 DSH 桌面端"><i></i></span>
             </div>
             <div class="node-title">DSH 代理</div>
-            <div class="node-sub" id="port-dsh-sub">127.0.0.1:3080 · Web GUI <span class="ms inline-ms">open_in_new</span></div>
+            <div class="node-sub node-sub-dsh" id="port-dsh-sub">
+              <span class="node-sub-status"><i id="m-dot-dsh" class="dot dot-gray"></i> <span id="m-dsh">—</span> · <span id="port-dsh-num">3080</span></span>
+              <span class="m3e-group m3e-compact dsh-mode-pill" id="dsh-mode-pill" role="group" aria-label="切换 DSH 打开方式">
+                <button type="button" class="m3e-btn" data-dsh-open="app" title="点击卡片打开桌面应用"><span class="ms">desktop_windows</span><span>应用</span></button>
+                <button type="button" class="m3e-btn" data-dsh-open="web" title="点击卡片打开网页版"><span class="ms">language</span><span>网页</span></button>
+              </span>
+              <span class="ms inline-ms">open_in_new</span>
+            </div>
           </article>
 
           <article class="card node clickable col-3" id="node-sl" data-act="openSnowluma" title="打开 SnowLuma QQ 网关控制台">
             <div class="node-top">
               <span class="node-ico"><span class="ms">chat</span></span>
-              <span class="node-badge"><i id="m-dot-sl" class="dot dot-gray"></i><span id="m-sl">—</span></span>
+              <span class="md-switch" id="sl-switch" role="switch" aria-label="SnowLuma 开关" title="点击启停 SnowLuma"><i></i></span>
             </div>
             <div class="node-title">SnowLuma</div>
-            <div class="node-sub" id="port-sl-sub">127.0.0.1:3000 · QQ 网关 <span class="ms inline-ms">open_in_new</span></div>
+            <div class="node-sub" id="port-sl-sub"><i id="m-dot-sl" class="dot dot-gray"></i> <span id="m-sl">—</span> · <span id="port-sl-num">3000</span> QQ 网关 <span class="ms inline-ms">open_in_new</span></div>
           </article>
 
           <article class="card node clickable col-3" id="comfy-card" title="点击切换 ComfyUI 启停">
@@ -268,7 +272,7 @@
             <div class="actions-tier primary-tier">
               <button class="act-btn tonal" data-act="restartAll">
                 <span class="ms">restart_alt</span>
-                <span class="act-txt"><b>重启全部服务</b><small>QQ · 网关 · 桥接</small></span>
+                <span class="act-txt"><b>重启全部服务</b><small>DSH · QQ · 网关 · 桥接</small></span>
               </button>
               <button class="act-btn tonal" data-act="restartBridge">
                 <span class="ms">sync</span>
@@ -288,7 +292,7 @@
             </div>
             <div class="actions-foot">
               <span class="ms">tips_and_updates</span>
-              <span>点击上方节点卡片可直达网页控制台；关闭窗口隐藏至系统托盘</span>
+              <span>点击节点卡片打开控制台/应用，右上角开关可单独启停；关闭窗口隐藏至系统托盘</span>
             </div>
           </article>
 
@@ -407,8 +411,8 @@
               </div>
               <div class="setting-row clickable-row" id="opt-ambient">
                 <div class="s-info">
-                  <b>环境生命动效</b>
-                  <small>无交互时保持小鲸鱼眨眼浮游、心跳波形、光晕呼吸与气泡氛围</small>
+                  <div class="s-title-row"><b>环境生命动效</b><span class="soft-chip" id="ambient-scene-chip">星云极光</span></div>
+                  <small>随主题色切换专属氛围动效与点击特效（星云极光 / 深海涌波 / 翡翠极光 / 樱吹雪 / 鎏金日曜 / 林间流萤），收进托盘自动休眠</small>
                 </div>
                 <span class="md-switch on" id="sw-ambient"><i></i></span>
               </div>
@@ -445,6 +449,24 @@
                 <div class="pal-chip" style="background:var(--md-primary-container);color:var(--md-on-primary-container)">Primary Container</div>
                 <div class="pal-chip" style="background:var(--md-secondary-container);color:var(--md-on-secondary-container)">Secondary Pill</div>
                 <div class="pal-chip" style="background:var(--md-surface-2);color:var(--md-on-surface);border:1px solid var(--md-outline-variant)">Surface 2</div>
+              </div>
+            </div>
+          </article>
+
+          <article class="card col-12">
+            <div class="card-head">
+              <h2>服务与打开偏好</h2>
+              <span class="card-meta">DSH 启动与打开方式</span>
+            </div>
+            <div class="setting-row dsh-open-row">
+              <div class="s-info">
+                <b>打开 DSH 方式</b>
+                <small id="dsh-open-desc">点击 DSH 卡片或快速入口时，选择拉起桌面应用还是浏览器网页版（127.0.0.1:3080）</small>
+              </div>
+              <div class="m3e-group" id="dsh-open-seg" role="group" aria-label="打开 DSH 方式">
+                <span class="m3e-lead"><span class="ms">launch</span><span>打开</span></span>
+                <button type="button" class="m3e-btn" data-dsh-open="app"><span class="ms">desktop_windows</span><span>桌面应用</span></button>
+                <button type="button" class="m3e-btn" data-dsh-open="web"><span class="ms">language</span><span>网页版</span></button>
               </div>
             </div>
           </article>
@@ -488,6 +510,17 @@
                   <button class="pill-btn small" data-browse-folder="dshHome"><span class="ms">folder_open</span>选择</button>
                 </div>
                 <div class="pack-chips hidden" id="dsh-pack-chips"></div>
+              </div>
+
+              <div class="cfg-row">
+                <div class="cfg-row-top">
+                  <label for="cfg-dshDesktopExe">DSH 桌面端（可选）</label>
+                  <span class="cfg-badge warn" id="badge-dshDesktopExe">未配置</span>
+                </div>
+                <div class="cfg-input-wrap">
+                  <input class="cfg-input" id="cfg-dshDesktopExe" type="text" placeholder="DeepSeek Harness.exe 路径（留空则自动打开网页版）" autocomplete="off">
+                  <button class="pill-btn small" data-browse-file="dshDesktopExe"><span class="ms">folder_open</span>选择</button>
+                </div>
               </div>
 
               <div class="cfg-row">
@@ -657,7 +690,7 @@
             <div class="card-head"><h2>快速入口</h2></div>
             <div class="about-links">
               <button class="pill-btn full-w" data-act="openBridge"><span class="ms">hub</span>打开桥接控制台</button>
-              <button class="pill-btn full-w" data-act="openDsh"><span class="ms">terminal</span>打开 DSH Web GUI</button>
+              <button class="pill-btn full-w" data-act="openDsh"><span class="ms">terminal</span><span id="about-open-dsh-lbl">打开 DSH 桌面端</span></button>
               <button class="pill-btn full-w" data-act="openSnowluma"><span class="ms">chat</span>打开 SnowLuma</button>
               <button class="pill-btn full-w" data-act="openFolder"><span class="ms">folder_open</span>打开桥接目录</button>
             </div>
@@ -692,6 +725,22 @@
   </div>
 </div>
 
+<div id="stop-modal-backdrop" class="jx-modal-backdrop" hidden aria-hidden="true">
+  <div class="jx-modal" role="dialog" aria-modal="true" aria-labelledby="stop-modal-title">
+    <div class="jx-modal-head">
+      <span class="jx-modal-ico"><span class="ms">power_settings_new</span></span>
+      <h3 id="stop-modal-title">是否一并关闭 DSH 桌面端？</h3>
+    </div>
+    <p class="jx-modal-desc">即将停止后台服务（桥接核心、SnowLuma 及相关模块）。检测到 DSH 代理正在运行，你可以选择保留 DSH 或一起关闭。</p>
+    <div class="jx-modal-actions">
+      <button class="pill-btn" id="stop-modal-cancel">取消</button>
+      <button class="pill-btn tonal" id="stop-modal-keep">保留 DSH</button>
+      <button class="pill-btn danger-tonal" id="stop-modal-close-dsh">一并关闭 DSH</button>
+    </div>
+  </div>
+</div>
+
+<canvas id="click-fx-canvas" class="click-fx-canvas" aria-hidden="true"></canvas>
 <div id="tip" role="tooltip"></div>
 <div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
 <script src="app.js"></script>

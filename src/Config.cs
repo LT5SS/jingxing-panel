@@ -57,6 +57,7 @@ internal sealed class AppConfig
     public string CompanionName { get; set; } = "AI 伙伴";
     public string BridgeDir { get; set; } = "";
     public string DshHome { get; set; } = "";
+    public string DshDesktopExe { get; set; } = "";
     public string SnowlumaDir { get; set; } = "";
     public string QqExe { get; set; } = "";
     public string NodeExe { get; set; } = "";
@@ -79,6 +80,7 @@ internal sealed class AppConfig
         CompanionName = string.IsNullOrWhiteSpace(CompanionName) ? "AI 伙伴" : CompanionName.Trim(),
         BridgeDir = (BridgeDir ?? "").Trim(),
         DshHome = (DshHome ?? "").Trim(),
+        DshDesktopExe = (DshDesktopExe ?? "").Trim(),
         SnowlumaDir = (SnowlumaDir ?? "").Trim(),
         QqExe = (QqExe ?? "").Trim(),
         NodeExe = (NodeExe ?? "").Trim(),
@@ -147,6 +149,13 @@ internal static class AutoDetector
             if (name.Equals("QQ.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(exe) && File.Exists(exe))
             {
                 SetIfEmptyOrOverwrite("qqExe", cfg.QqExe, exe, "process", v => cfg.QqExe = v);
+                continue;
+            }
+
+            if (name.Equals("DeepSeek Harness.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(exe) && File.Exists(exe))
+                    SetIfEmptyOrOverwrite("dshDesktopExe", cfg.DshDesktopExe, exe, "process", v => cfg.DshDesktopExe = v);
                 continue;
             }
 
@@ -236,6 +245,16 @@ internal static class AutoDetector
         else if (packCandidates.Count > 0)
         {
             SetIfEmptyOrOverwrite("dshHome", cfg.DshHome, packCandidates[0], "scan", v => cfg.DshHome = v);
+        }
+
+        // 3.5) DSH 桌面端（DeepSeek Harness.exe）标准目录与 DSH_HOME 同级扫描
+        if (overwriteExisting || string.IsNullOrWhiteSpace(cfg.DshDesktopExe) || !File.Exists(cfg.DshDesktopExe))
+        {
+            var foundDesktop = FindDshDesktopExe(cfg.DshHome);
+            if (!string.IsNullOrEmpty(foundDesktop))
+            {
+                SetIfEmptyOrOverwrite("dshDesktopExe", cfg.DshDesktopExe, foundDesktop, "scan", v => cfg.DshDesktopExe = v);
+            }
         }
 
         // 4) QQNT 安装路径（注册表 & 常见安装目录）
@@ -430,6 +449,7 @@ internal static class AutoDetector
 
         var bridgeOk = cfg.HasValidBridge;
         var dshOk = !string.IsNullOrWhiteSpace(cfg.DshHome) && Directory.Exists(cfg.DshHome);
+        var dshDesktopOk = !string.IsNullOrWhiteSpace(cfg.DshDesktopExe) && File.Exists(cfg.DshDesktopExe);
         var slOk = !string.IsNullOrWhiteSpace(cfg.SnowlumaDir) && File.Exists(Path.Combine(cfg.SnowlumaDir, "index.mjs"));
         var qqOk = !string.IsNullOrWhiteSpace(cfg.QqExe) && File.Exists(cfg.QqExe);
         var nodeOk = !string.IsNullOrWhiteSpace(cfg.NodeExe) && File.Exists(cfg.NodeExe);
@@ -440,6 +460,7 @@ internal static class AutoDetector
         {
             ["bridgeDir"] = new() { Found = bridgeOk, Source = ResolveSrc("bridgeDir", bridgeOk), Detail = bridgeOk ? "已检测到 src\\bridge.js" : "未找到 qq-bridge 目录" },
             ["dshHome"] = new() { Found = dshOk, Source = ResolveSrc("dshHome", dshOk), Detail = dshOk ? $"DSH Pack（共找到 {packCandidates.Count} 个候选）" : "未检测到 DSH_HOME 或 dsh-packs" },
+            ["dshDesktopExe"] = new() { Found = dshDesktopOk, Source = ResolveSrc("dshDesktopExe", dshDesktopOk), Detail = dshDesktopOk ? "已定位 DeepSeek Harness.exe" : "未检测到 DSH 桌面端（可选，留空时将打开网页版）" },
             ["snowlumaDir"] = new() { Found = slOk, Source = ResolveSrc("snowlumaDir", slOk), Detail = slOk ? "已检测到 index.mjs" : "未找到 SnowLuma 目录" },
             ["qqExe"] = new() { Found = qqOk, Source = ResolveSrc("qqExe", qqOk), Detail = qqOk ? "已定位 QQ.exe" : "未检测到 QQ.exe（可选）" },
             ["nodeExe"] = new() { Found = nodeOk, Source = ResolveSrc("nodeExe", nodeOk), Detail = nodeOk ? "已定位 node.exe" : "未找到 node.exe" },
@@ -464,7 +485,7 @@ internal static class AutoDetector
         var list = new List<RunningProcInfo>();
         try
         {
-            const string psCmd = "-NoProfile -Command \"Get-CimInstance Win32_Process -Filter \\\"Name='node.exe' OR (Name='QQ.exe' AND NOT CommandLine LIKE '%--type=%')\\\" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress\"";
+            const string psCmd = "-NoProfile -Command \"Get-CimInstance Win32_Process -Filter \\\"Name='node.exe' OR (Name='QQ.exe' AND NOT CommandLine LIKE '%--type=%') OR (Name='DeepSeek Harness.exe' AND NOT CommandLine LIKE '%--type=%')\\\" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress\"";
             var psi = new ProcessStartInfo("powershell", psCmd)
             {
                 UseShellExecute = false,
@@ -619,6 +640,47 @@ internal static class AutoDetector
         }
         catch { }
         return list.OrderByDescending(x => x.activity).Select(x => x.path).ToList();
+    }
+
+    private static string FindDshDesktopExe(string dshHome)
+    {
+        var candidates = new List<string>();
+        try
+        {
+            var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            candidates.Add(Path.Combine(localApp, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe"));
+            candidates.Add(Path.Combine(localApp, "DeepSeek Harness", "DeepSeek Harness.exe"));
+            candidates.Add(Path.Combine(progFiles, "DeepSeek Harness", "DeepSeek Harness.exe"));
+        }
+        catch { }
+
+        if (!string.IsNullOrWhiteSpace(dshHome) && Directory.Exists(dshHome))
+        {
+            candidates.Add(Path.Combine(dshHome, "DeepSeek Harness.exe"));
+            try
+            {
+                var parent = Directory.GetParent(dshHome.TrimEnd('\\', '/'))?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
+                {
+                    foreach (var sibling in Directory.GetDirectories(parent))
+                    {
+                        candidates.Add(Path.Combine(sibling, "DeepSeek Harness.exe"));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        foreach (var c in candidates)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(c) && File.Exists(c)) return c;
+            }
+            catch { }
+        }
+        return "";
     }
 
     private static (string path, string source)? FindQqExe()
