@@ -47,7 +47,7 @@
 - Microsoft Edge WebView2 Runtime（Win11 与新版 Win10 通常已自带）
 
 ### 2. 下载并启动
-1. 前往本仓库 [**Releases**](https://github.com/LT5SS/jingxing-panel/releases) 下载 `JingXingPanel-v1.3.0-win-x64.zip` 解压，或直接下载单文件 `JingXingPanel.exe`。
+1. 前往本仓库 [**Releases**](https://github.com/LT5SS/jingxing-panel/releases) 下载 `JingXingPanel-v1.4.0-win-x64.zip` 解压，或直接下载单文件 `JingXingPanel.exe`。
 2. 直接双击打开即可：
    - 如果你原来的机器人后台服务正在运行，面板基本会**全自动识别**完成并保存为同目录下的 `config.json`；
    - 如果有少数路径放在深层目录没自动扫到，或者你想手动隐藏某个模块，切到左侧 **「环境」** 页点「选择」或「重新嗅探」，再点 **「保存并应用」** 就行。
