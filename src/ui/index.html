@@ -154,16 +154,25 @@
               </div>
               <button class="hero-toggle play" id="hero-toggle" title="点击启动服务">
                 <span class="hero-fab-glow" aria-hidden="true"></span>
+                <span class="hero-fab-ring" aria-hidden="true">
+                  <svg viewBox="0 0 100 100" class="hero-fab-ring-svg" id="hero-fab-ring-svg"></svg>
+                </span>
                 <span class="hero-fab-spin" aria-hidden="true">
-                  <svg viewBox="0 0 100 100" class="hero-fab-svg">
-                    <path id="hero-fab-path" d=""/>
+                  <svg viewBox="0 0 100 100" class="hero-fab-svg" id="hero-fab-svg">
+                    <defs id="hero-fab-defs"></defs>
+                    <clipPath id="hero-fab-clip">
+                      <path id="hero-fab-clip-path" d=""/>
+                    </clipPath>
+                    <path id="hero-fab-path" class="hero-fab-base" d=""/>
+                    <g id="hero-fab-art" class="hero-fab-art" clip-path="url(#hero-fab-clip)"></g>
+                    <path id="hero-fab-rim" class="hero-fab-rim" d=""/>
                   </svg>
                 </span>
                 <span class="hero-fab-ico" aria-hidden="true">
-                  <svg class="fab-glyph glyph-play" viewBox="0 0 24 24" width="30" height="30">
+                  <svg class="fab-glyph glyph-play" id="hero-glyph-play" viewBox="0 0 24 24" width="30" height="30">
                     <path d="M8.5 6.3c0-1.1 1.2-1.8 2.2-1.2l9.2 5.7c.9.6.9 1.9 0 2.4l-9.2 5.7c-1 .6-2.2-.1-2.2-1.2V6.3Z" fill="currentColor"/>
                   </svg>
-                  <svg class="fab-glyph glyph-pause" viewBox="0 0 24 24" width="28" height="28">
+                  <svg class="fab-glyph glyph-pause" id="hero-glyph-pause" viewBox="0 0 24 24" width="28" height="28">
                     <rect x="6.5" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/>
                     <rect x="13.7" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/>
                   </svg>

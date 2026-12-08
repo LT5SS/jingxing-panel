@@ -150,6 +150,7 @@ const ambientEngine = (() => {
   let needsResize = true, rectDirty = true, stageRect = null, heroRect = null;
   let scene = '', seedHex = '#7c5dff', isLight = false, pal = {};
   let rafId = 0, lastDraw = 0, time = 0, energy = 0, hoverEnergy = 0;
+  let runLevel = 0, runInited = false, prevRunTarget = false, wakeSurge = 0, pendingWakeStage = false, pendingWakeHero = false;
   let stageState = null, heroState = null;
   const clickBursts = [];
   const MAX_CLICKS = 12;
@@ -350,7 +351,11 @@ const ambientEngine = (() => {
       size: rand(5, 9), ph: rand(0, TAU),
     };
   }
-  function drawBubbles(ctx, arr, w, h, f, recycle) {
+  function slotVis(idx, total, minCnt, r) {
+    const active = lerp(minCnt, total, clamp(r, 0, 1));
+    return clamp(active - idx, 0, 1);
+  }
+  function drawBubbles(ctx, arr, w, h, f, recycle, minCnt = 0) {
     for (let i = arr.length - 1; i >= 0; i--) {
       const b = arr[i];
       b.y -= (b.vy * f.dt) / Math.max(120, h);
@@ -359,12 +364,14 @@ const ambientEngine = (() => {
         else arr.splice(i, 1);
         continue;
       }
+      const vis = recycle ? slotVis(i, arr.length, minCnt, f.r) : 1;
+      if (vis <= 0.01) continue;
       const edge = clamp((1.05 - b.y) / 0.14, 0, 1) * clamp((b.y + 0.02) / 0.16, 0, 1);
       const x = (b.x - f.px * 0.04 * b.z) * w + Math.sin(f.t * b.wob + b.ph) * b.drift;
       const y = (b.y - f.py * 0.04 * b.z) * h;
       const wob = Math.sin(f.t * b.wob * 2.2 + b.ph) * 0.09;
       const rx = b.r * (1 + wob), ry = b.r * (1 - wob);
-      const a = edge * lerp(0.35, 0.85, b.z) * f.m;
+      const a = edge * lerp(0.35, 0.85, b.z) * f.m * vis;
       ctx.globalAlpha = a * 0.16;
       ctx.fillStyle = `rgb(${pal.a})`;
       ctx.beginPath();
@@ -380,7 +387,7 @@ const ambientEngine = (() => {
 
   /* ---------- 六个场景 ---------- */
   const IMPL = {
-    // 紫罗兰 · 星云极光：三团漂移星云 + 景深星空（亮星带十字星芒）+ 流星（切换主题时流星雨）
+    // 紫罗兰 · 星云极光：关闭时静谧深空微星；开启后星云铺开、划过流星
     violet: {
       init(hero) {
         return {
@@ -393,39 +400,55 @@ const ambientEngine = (() => {
           next: rand(0.8, 2.6),
         };
       },
+      onWake(st, w, h, hero) {
+        const cnt = hero ? 2 : 3;
+        for (let i = 0; i < cnt; i++) {
+          const m = newMeteor(w, h, hero);
+          m.age = -i * 0.18;
+          st.meteors.push(m);
+        }
+        st.next = rand(1.6, 3.2);
+      },
       draw(ctx, st, w, h, f) {
         const M = Math.max(w, h);
+        const nebVis = lerp(0.06, 1.0 + f.w * 0.45, f.r);
+        const nebRad = lerp(0.60, 1.0 + f.w * 0.18, f.r);
         ctx.globalCompositeOperation = f.A;
         const hz = f.L ? 0.1 : 0.15;
         for (const n of st.nebula) {
           const x = (n.ox + Math.sin(f.t * n.fx + n.ph) * n.ax - f.px * 0.05) * w;
           const y = (n.oy + Math.cos(f.t * n.fy + n.ph) * n.ay - f.py * 0.05) * h;
-          blit(ctx, sprite('haze', pal[n.k]), x, y, n.r * M, hz * (0.82 + 0.18 * Math.sin(f.t * 0.27 + n.ph)) * (1 + f.e * 0.5));
+          blit(ctx, sprite('haze', pal[n.k]), x, y, n.r * M * nebRad, hz * nebVis * (0.82 + 0.18 * Math.sin(f.t * 0.27 + n.ph)) * (1 + f.e * 0.4));
         }
         const drift = f.dt * 0.006;
+        const starVis = lerp(0.58, 1.0, f.r);
+        const flareVis = lerp(0.16, 1.0 + f.w * 0.4, f.r);
         for (const s of st.stars) {
           s.x -= drift * (0.25 + s.z);
           if (s.x < -0.03) { s.x = 1.03; s.y = Math.random(); }
           const x = (s.x - f.px * 0.035 * s.z) * w;
           const y = (s.y - f.py * 0.035 * s.z) * h;
           const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * s.tw * 1.6 + s.ph), 2.4);
-          const a = (0.22 + 0.78 * tw) * lerp(0.32, 1, s.z) * f.m * (1 + f.e * 0.35);
+          const a = (0.22 + 0.78 * tw) * lerp(0.32, 1, s.z) * f.m * starVis * (1 + f.e * 0.3);
           blit(ctx, sprite('core', s.tint ? pal.b : pal.s), x, y, s.r * 4.4, a);
-          if (s.flare && tw > 0.3) blit(ctx, sprite('flare', pal.w), x, y, s.r * (8 + 12 * tw), a * 0.7);
+          if (s.flare && tw > 0.3) blit(ctx, sprite('flare', pal.w), x, y, s.r * (8 + 12 * tw), a * 0.7 * flareVis);
         }
-        st.next -= f.dt * (1 + f.e * 5);
-        if (st.next <= 0) {
-          st.meteors.push(newMeteor(w, h, f.hero));
-          st.next = f.hero ? rand(2.8, 5.5) : rand(2.0, 4.6);
+        if (f.r >= 0.45) {
+          st.next -= f.dt * (1 + f.e * 5);
+          if (st.next <= 0) {
+            st.meteors.push(newMeteor(w, h, f.hero));
+            st.next = f.hero ? rand(2.8, 5.5) : rand(2.0, 4.6);
+          }
         }
         for (let i = st.meteors.length - 1; i >= 0; i--) {
           const m = st.meteors[i];
           m.age += f.dt;
+          if (m.age < 0) continue;
           const p = m.age / m.life;
           if (p >= 1) { st.meteors.splice(i, 1); continue; }
           m.x += m.vx * f.dt;
           m.y += m.vy * f.dt;
-          const fade = bell(p) * f.m;
+          const fade = bell(p) * f.m * clamp(lerp(0.25, 1.15, f.r), 0, 1);
           const sp = Math.hypot(m.vx, m.vy) || 1;
           const tl = m.len * (0.4 + 0.6 * Math.min(1, p * 3));
           const tx = m.x - (m.vx / sp) * tl, ty = m.y - (m.vy / sp) * tl;
@@ -446,7 +469,7 @@ const ambientEngine = (() => {
       },
     },
 
-    // 海鲸蓝 · 深海涌波：水面透光 + 丁达尔光柱 + 焦散光网 + 海雪 + 摇摆形变的玻璃气泡 + 气泡串
+    // 海鲸蓝 · 深海涌波：关闭时浪幅压平如镜面、水柱收暗、只剩零星微泡；开启瞬间浪涌抬升、丁达尔光束亮起、气泡成群上浮
     ocean: {
       init(hero) {
         const ns = hero ? 3 : 5;
@@ -458,9 +481,27 @@ const ambientEngine = (() => {
           nextStream: rand(1.5, 4),
         };
       },
+      onWake(st, w, h, hero) {
+        const clusters = hero ? 2 : 3;
+        for (let c = 0; c < clusters; c++) {
+          const sx = lerp(0.18, 0.84, (c + Math.random() * 0.5) / clusters);
+          const cnt = hero ? 5 : 7;
+          for (let i = 0; i < cnt; i++) {
+            const b = newBubble(hero, false, rand(0.55, 0.96));
+            b.x = sx + rand(-0.016, 0.016);
+            b.y = 1.03 + i * 0.04 + c * 0.05;
+            b.r = rand(1.4, hero ? 3.2 : 4.0);
+            b.vy = rand(65, 105);
+            st.stream.push(b);
+          }
+        }
+        st.nextStream = rand(1.8, 3.6);
+      },
       draw(ctx, st, w, h, f) {
+        const shaftVis = lerp(0.06, 1.0 + f.w * 0.55, f.r);
+        const surfVis = lerp(0.28, 1.0 + f.w * 0.45, f.r);
         ctx.globalCompositeOperation = f.A;
-        blitE(ctx, sprite('haze', pal.b), w * (0.5 - f.px * 0.06), -h * 0.06, w * 0.75, h * (f.hero ? 0.5 : 0.36), (f.L ? 0.12 : 0.17) * (0.9 + 0.1 * Math.sin(f.t * 0.4)) * (1 + f.e * 0.4));
+        blitE(ctx, sprite('haze', pal.b), w * (0.5 - f.px * 0.06), -h * 0.06, w * 0.75, h * (f.hero ? 0.5 : 0.36), (f.L ? 0.12 : 0.17) * surfVis * (0.9 + 0.1 * Math.sin(f.t * 0.4)) * (1 + f.e * 0.3));
         const grads = {};
         for (const k of ['a', 'b']) {
           const g = ctx.createLinearGradient(0, 0, 0, h);
@@ -472,7 +513,7 @@ const ambientEngine = (() => {
         for (const s of st.shafts) {
           const sway = Math.sin(f.t * s.sp + s.ph) * 0.035 - f.px * 0.04;
           const xt = (s.x + sway) * w, xb = xt + s.skew * w, hw = s.wd * w;
-          ctx.globalAlpha = (f.L ? 0.07 : 0.085) * (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(f.t * s.sp * 1.7 + s.ph * 2))) * (1 + f.e * 0.6);
+          ctx.globalAlpha = (f.L ? 0.07 : 0.085) * shaftVis * (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(f.t * s.sp * 1.7 + s.ph * 2))) * (1 + f.e * 0.45);
           ctx.fillStyle = grads[s.k];
           ctx.beginPath();
           ctx.moveTo(xt - hw * 0.35, 0);
@@ -485,45 +526,52 @@ const ambientEngine = (() => {
         ctx.lineWidth = 1.1;
         ctx.strokeStyle = `rgb(${pal.s})`;
         const lines = f.hero ? 3 : 5, depth = f.hero ? 0.4 : 0.3;
+        const cAmp = lerp(0.15, 1.0, f.r);
+        const cVis = lerp(0.20, 1.0, f.r);
         for (let i = 0; i < lines; i++) {
           const y0 = (h * depth * (i + 0.6)) / lines;
-          ctx.globalAlpha = (f.L ? 0.05 : 0.075) * (1 - (i / lines) * 0.6);
+          ctx.globalAlpha = (f.L ? 0.05 : 0.075) * cVis * (1 - (i / lines) * 0.6);
           ctx.beginPath();
           for (let x = 0; x <= w + 16; x += 16) {
             const n = x / w;
-            const y = y0 + Math.sin(n * 11 + f.t * 0.9 + i * 1.7) * 6 + Math.sin(n * 23 - f.t * 1.3 + i) * 3.5;
+            const y = y0 + (Math.sin(n * 11 + f.t * 0.9 + i * 1.7) * 6 + Math.sin(n * 23 - f.t * 1.3 + i) * 3.5) * cAmp;
             if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
           }
           ctx.stroke();
         }
+        const snowVis = lerp(0.25, 1.0, f.r);
         for (const p of st.snow) {
           p.y += p.vy * f.dt * (0.4 + p.z);
           if (p.y > 1.02) { p.y = -0.02; p.x = Math.random(); }
           const x = (p.x + Math.sin(f.t * 0.5 + p.ph) * 0.006 - f.px * 0.03 * p.z) * w;
           const y = (p.y - f.py * 0.03 * p.z) * h;
-          blit(ctx, sprite('core', pal.s), x, y, lerp(1.4, 3.6, p.z), (0.18 + 0.32 * p.z) * f.m * (0.6 + 0.4 * Math.sin(f.t * 1.4 + p.ph)));
+          blit(ctx, sprite('core', pal.s), x, y, lerp(1.4, 3.6, p.z), (0.18 + 0.32 * p.z) * f.m * snowVis * (0.6 + 0.4 * Math.sin(f.t * 1.4 + p.ph)));
         }
-        st.nextStream -= f.dt * (1 + f.e * 4);
-        if (st.nextStream <= 0) {
-          const sx = rand(0.1, 0.9), cnt = f.hero ? 5 : 7;
-          for (let i = 0; i < cnt; i++) {
-            const b = newBubble(f.hero, false, rand(0.55, 0.95));
-            b.x = sx + rand(-0.01, 0.01); b.y = 1.04 + i * 0.035; b.r = rand(1.2, f.hero ? 2.8 : 3.6); b.vy = rand(60, 95);
-            st.stream.push(b);
+        if (f.r >= 0.45) {
+          st.nextStream -= f.dt * (1 + f.e * 4);
+          if (st.nextStream <= 0) {
+            const sx = rand(0.1, 0.9), cnt = f.hero ? 5 : 7;
+            for (let i = 0; i < cnt; i++) {
+              const b = newBubble(f.hero, false, rand(0.55, 0.95));
+              b.x = sx + rand(-0.01, 0.01); b.y = 1.04 + i * 0.035; b.r = rand(1.2, f.hero ? 2.8 : 3.6); b.vy = rand(60, 95);
+              st.stream.push(b);
+            }
+            st.nextStream = f.hero ? rand(3, 6) : rand(2.2, 5);
           }
-          st.nextStream = f.hero ? rand(3, 6) : rand(2.2, 5);
         }
-        drawBubbles(ctx, st.bubbles, w, h, f, true);
+        drawBubbles(ctx, st.bubbles, w, h, f, true, f.hero ? 2 : 5);
         drawBubbles(ctx, st.stream, w, h, f, false);
         if (f.hero) {
           ctx.globalCompositeOperation = 'source-over';
+          const ampScale = lerp(0.10, 1.0 + f.w * 0.48, f.r);
+          const waveVis = lerp(0.45, 1.0, f.r);
           for (let L = 0; L < 3; L++) {
-            const yb = h * (0.8 + L * 0.055);
-            const amp = 7 - L * 1.6, fr = 0.014 + L * 0.006;
+            const yb = h * (0.8 + L * 0.055 + (1 - f.r) * 0.055);
+            const amp = (7 - L * 1.6) * ampScale, fr = 0.014 + L * 0.006;
             const ph = f.t * (0.9 + L * 0.35) * (L % 2 ? -1 : 1) + L;
             const waveY = (x) => yb + Math.sin(x * fr + ph) * amp + Math.sin(x * fr * 2.3 - ph * 0.7) * amp * 0.35;
             const g = ctx.createLinearGradient(0, yb - amp, 0, h);
-            g.addColorStop(0, `rgba(${pal[L === 1 ? 'b' : 'a']},${(f.L ? 0.1 : 0.13) + L * 0.03})`);
+            g.addColorStop(0, `rgba(${pal[L === 1 ? 'b' : 'a']},${((f.L ? 0.1 : 0.13) + L * 0.03) * waveVis})`);
             g.addColorStop(1, `rgba(${pal.c},0)`);
             ctx.globalAlpha = 1;
             ctx.fillStyle = g;
@@ -534,7 +582,7 @@ const ambientEngine = (() => {
             ctx.closePath();
             ctx.fill();
             if (L === 0) {
-              ctx.strokeStyle = `rgba(${pal.s},${f.L ? 0.25 : 0.35})`;
+              ctx.strokeStyle = `rgba(${pal.s},${(f.L ? 0.25 : 0.35) * lerp(0.55, 1.0 + f.w * 0.25, f.r)})`;
               ctx.lineWidth = 1.2;
               ctx.beginPath();
               for (let x = 0; x <= w + 10; x += 10) { if (x === 0) ctx.moveTo(x, waveY(x)); else ctx.lineTo(x, waveY(x)); }
@@ -545,7 +593,7 @@ const ambientEngine = (() => {
       },
     },
 
-    // 青碧玉 · 翡翠极光帘：竖向光束组成的极光帘（下缘亮、上缘带紫）+ 底光 + 微星 + 上浮磷光
+    // 青碧玉 · 翡翠极光帘：关闭时低伏冷雾；开启后翡翠极光帘垂落摇曳
     jade: {
       init(hero) {
         const nc = hero ? 2 : 3;
@@ -562,39 +610,48 @@ const ambientEngine = (() => {
       },
       draw(ctx, st, w, h, f) {
         ctx.globalCompositeOperation = f.A;
+        blitE(ctx, sprite('haze', pal.b), w * (0.5 - f.px * 0.03), h * 0.93, w * 0.76, h * (f.hero ? 0.24 : 0.17), (f.L ? 0.09 : 0.12) * lerp(1.0, 0.35, f.r));
+        const starVis = lerp(0.42, 1.0, f.r);
         for (const s of st.stars) {
           const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * s.tw * 1.5 + s.ph), 2);
-          blit(ctx, sprite('core', pal.w), (s.x - f.px * 0.02 * s.z) * w, (s.y - f.py * 0.02 * s.z) * h, lerp(1.2, 3, s.z), (0.12 + 0.4 * tw) * f.m);
+          blit(ctx, sprite('core', pal.w), (s.x - f.px * 0.02 * s.z) * w, (s.y - f.py * 0.02 * s.z) * h, lerp(1.2, 3, s.z), (0.12 + 0.4 * tw) * f.m * starVis);
         }
         const step = f.hero ? 6 : 9;
         const boost = 1 + f.e * 0.7;
+        const cVis = lerp(0.08, 1.0 + f.w * 0.45, f.r);
+        const cDrop = lerp(0.18, 1.0 + f.w * 0.22, f.r);
+        const cAmp = lerp(0.18, boost, f.r);
         for (const c of st.curtains) {
           const spr = sprite('strip', pal[c.k], pal.c);
-          blitE(ctx, sprite('haze', pal[c.k]), w * (0.5 - f.px * 0.04), h * c.y, w * 0.6, h * 0.16, (f.L ? 0.05 : 0.07) * boost);
-          const base = (f.L ? 0.16 : 0.22) * boost;
+          blitE(ctx, sprite('haze', pal[c.k]), w * (0.5 - f.px * 0.04), h * c.y, w * 0.6, h * 0.16, (f.L ? 0.05 : 0.07) * boost * cVis);
+          const base = (f.L ? 0.16 : 0.22) * boost * cVis;
           const ph = f.t * c.sp;
           const dir = c.sp < 0 ? -1 : 1;
           for (let x = -step; x <= w + step; x += step) {
             const n = x / w;
-            const ey = h * (c.y + c.amp * boost * (Math.sin(n * c.f1 * TAU + ph * 2 + c.ph) + 0.45 * Math.sin(n * c.f2 * TAU - ph * 3.1)));
-            const ch = h * c.hgt * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(n * 7.3 + f.t * 0.7 + c.ph)));
+            const ey = h * (c.y + c.amp * cAmp * (Math.sin(n * c.f1 * TAU + ph * 2 + c.ph) + 0.45 * Math.sin(n * c.f2 * TAU - ph * 3.1)));
+            const ch = h * c.hgt * cDrop * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(n * 7.3 + f.t * 0.7 + c.ph)));
             const ray = Math.pow(0.5 + 0.5 * Math.sin(n * c.f2 * 9 + f.t * 1.1 * dir + c.ph * 3), 1.8);
             const env = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(n * 2.1 - f.t * 0.18 + c.ph));
             ctx.globalAlpha = Math.min(1, base * (0.25 + 0.75 * ray) * env);
             ctx.drawImage(spr, x - f.px * 0.05 * w, ey - ch, step + 1.5, ch * 1.06);
           }
         }
-        for (const m of st.motes) {
+        const minMote = f.hero ? 2 : 5;
+        for (let i = 0; i < st.motes.length; i++) {
+          const m = st.motes[i];
           m.y -= m.vy * f.dt * (0.5 + m.z);
           if (m.y < -0.03) { m.y = 1.03; m.x = Math.random(); }
+          const vis = slotVis(i, st.motes.length, minMote, f.r);
+          if (vis <= 0.01) continue;
           const x = (m.x + Math.sin(f.t * 0.6 + m.ph) * 0.01 - f.px * 0.04 * m.z) * w;
           const y = (m.y - f.py * 0.04 * m.z) * h;
-          blit(ctx, sprite('core', pal.s), x, y, lerp(1.6, 4.2, m.z), (0.2 + 0.5 * (0.5 + 0.5 * Math.sin(f.t * 2 + m.ph))) * lerp(0.4, 1, m.z) * f.m);
+          blit(ctx, sprite('core', pal.s), x, y, lerp(1.6, 4.2, m.z), (0.2 + 0.5 * (0.5 + 0.5 * Math.sin(f.t * 2 + m.ph))) * lerp(0.4, 1, m.z) * f.m * vis);
         }
       },
     },
 
-    // 樱绯红 · 樱吹雪：暖粉暮光 + 失焦光斑 + 带渐变/高光/中脉的立体花瓣（景深 + 3D 翻转）+ 阵风
+    // 樱绯红 · 樱吹雪：关闭时偶飘一两片落瓣；开启时一阵清风卷起樱吹雪
     sakura: {
       init(hero) {
         return {
@@ -605,46 +662,57 @@ const ambientEngine = (() => {
           nextGust: rand(3, 7),
         };
       },
+      onWake(st) {
+        st.gust = 1.45;
+        st.nextGust = rand(4, 7);
+      },
       draw(ctx, st, w, h, f) {
         const M = Math.max(w, h);
+        const hazeVis = lerp(0.16, 1.0 + f.w * 0.38, f.r);
         ctx.globalCompositeOperation = f.A;
-        blit(ctx, sprite('haze', pal.a), w * (0.86 - f.px * 0.04), h * (0.12 - f.py * 0.04), M * 0.5, (f.L ? 0.1 : 0.13) * (1 + f.e * 0.4));
+        blit(ctx, sprite('haze', pal.a), w * (0.86 - f.px * 0.04), h * (0.12 - f.py * 0.04), M * 0.5, (f.L ? 0.1 : 0.13) * hazeVis * (1 + f.e * 0.3));
         for (const b of st.bokeh) {
           const x = (b.x + Math.sin(f.t * b.sp + b.ph) * 0.02 - f.px * 0.02) * w;
           const y = (b.y + Math.cos(f.t * b.sp * 0.8 + b.ph) * 0.02 - f.py * 0.02) * h;
-          blit(ctx, sprite('bokeh', pal[b.k]), x, y, b.r * M, (f.L ? 0.1 : 0.12) * (0.6 + 0.4 * Math.sin(f.t * b.sp * 2 + b.ph)));
+          blit(ctx, sprite('bokeh', pal[b.k]), x, y, b.r * M, (f.L ? 0.1 : 0.12) * hazeVis * (0.6 + 0.4 * Math.sin(f.t * b.sp * 2 + b.ph)));
         }
         for (const fl of st.flecks) {
           const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * fl.tw * 1.7 + fl.ph), 3);
-          blit(ctx, sprite('core', pal.w), fl.x * w, fl.y * h, 2.6, tw * 0.6 * f.m);
+          blit(ctx, sprite('core', pal.w), fl.x * w, fl.y * h, 2.6, tw * 0.6 * f.m * hazeVis);
         }
-        st.nextGust -= f.dt;
-        if (st.nextGust <= 0 || (f.e > 0.85 && st.gust < 0.4)) { st.gust = 1; st.nextGust = rand(5, 10); }
+        if (f.r >= 0.45) {
+          st.nextGust -= f.dt;
+          if (st.nextGust <= 0 || (f.e > 0.85 && st.gust < 0.4)) { st.gust = 1; st.nextGust = rand(5, 10); }
+        }
         st.gust *= Math.exp(-f.dt * 0.9);
-        const wind = 1 + st.gust * 2.4;
+        const wind = lerp(0.55, 1, f.r) + st.gust * 2.4;
         ctx.globalCompositeOperation = 'source-over';
         const sprDeep = sprite('petal', pal.a, pal.b);
         const sprLight = sprite('petal', pal.w, pal.a);
-        for (const p of st.petals) {
+        const minPetal = f.hero ? 2 : 4;
+        for (let i = 0; i < st.petals.length; i++) {
+          const p = st.petals[i];
           p.x += ((p.vx * wind + Math.sin(f.t * 1.1 + p.ph) * p.sway) * f.dt) / Math.max(240, w);
           p.y += (p.vy * (1 - st.gust * 0.25) * f.dt) / Math.max(180, h);
           p.rot += p.vr * f.dt * (1 + st.gust);
           p.tum += p.vt * f.dt * (1 + st.gust * 0.8);
           if (p.y > 1.08 || p.x > 1.1) Object.assign(p, newPetal(f.hero, false, p.z));
+          const vis = slotVis(i, st.petals.length, minPetal, f.r);
+          if (vis <= 0.01) continue;
           const x = (p.x - f.px * 0.05 * p.z) * w, y = (p.y - f.py * 0.05 * p.z) * h;
           const s = p.size / 26;
           ctx.save();
           ctx.translate(x, y);
           ctx.rotate(p.rot);
           ctx.scale(s * (0.82 + 0.18 * Math.sin(p.tum * 0.7 + p.ph)), s * Math.max(0.14, Math.abs(Math.cos(p.tum))));
-          ctx.globalAlpha = lerp(0.35, 0.92, p.z) * (f.L ? 0.85 : 0.9);
+          ctx.globalAlpha = lerp(0.35, 0.92, p.z) * (f.L ? 0.85 : 0.9) * vis;
           ctx.drawImage(p.deep ? sprDeep : sprLight, -32, -32, 64, 64);
           ctx.restore();
         }
       },
     },
 
-    // 琥珀金 · 鎏金日曜：呼吸的太阳 + 缓慢摆动的光扇 + 跟随指针的镜头光晕 + 随光强变化的金尘 + 余烬
+    // 琥珀金 · 鎏金日曜：关闭时微弱余晖；开启时日曜绽光、暖金火星上涌
     amber: {
       init(hero) {
         const nr = hero ? 6 : 9;
@@ -662,11 +730,21 @@ const ambientEngine = (() => {
           ],
         };
       },
+      onWake(st) {
+        for (let i = 0; i < st.embers.length; i += 2) {
+          const e = st.embers[i];
+          e.x = rand(0.08, 0.92);
+          e.y = rand(0.75, 1.02);
+          e.age = 0;
+        }
+      },
       draw(ctx, st, w, h, f) {
         const M = Math.max(w, h);
         ctx.globalCompositeOperation = f.A;
         const sx = st.sun.x * w - f.px * 0.03 * w, sy = st.sun.y * h - f.py * 0.03 * h;
-        const pulse = 0.85 + 0.15 * Math.sin(f.t * 0.6) + f.e * 0.5;
+        const sunVis = lerp(0.18, 1.0 + f.w * 0.50, f.r);
+        const rayVis = lerp(0.04, 1.0 + f.w * 0.65, f.r);
+        const pulse = (0.85 + 0.15 * Math.sin(f.t * 0.6) + f.e * 0.4) * sunVis;
         blit(ctx, sprite('haze', pal.b), sx, sy, M * 0.62, (f.L ? 0.14 : 0.2) * pulse);
         blit(ctx, sprite('glow', pal.w), sx, sy, M * 0.12, (f.L ? 0.16 : 0.3) * pulse);
         const len = Math.hypot(w, h) * 1.25;
@@ -679,7 +757,7 @@ const ambientEngine = (() => {
         for (const r of st.rays) {
           const a0 = r.ang + Math.sin(f.t * 0.06 + r.ph) * 0.05;
           const hw = r.wd * (0.8 + 0.2 * Math.sin(f.t * r.sp + r.ph));
-          ctx.globalAlpha = (f.L ? 0.08 : 0.11) * (0.4 + 0.6 * (0.5 + 0.5 * Math.sin(f.t * r.sp * 1.3 + r.ph))) * (1 + f.e * 0.8);
+          ctx.globalAlpha = (f.L ? 0.08 : 0.11) * rayVis * (0.4 + 0.6 * (0.5 + 0.5 * Math.sin(f.t * r.sp * 1.3 + r.ph))) * (1 + f.e * 0.5);
           ctx.beginPath();
           ctx.moveTo(sx, sy);
           ctx.lineTo(sx + Math.cos(a0 - hw) * len, sy + Math.sin(a0 - hw) * len);
@@ -691,7 +769,7 @@ const ambientEngine = (() => {
         for (const g of st.ghosts) {
           const gx = sx + (tx - sx) * g.d * 1.15, gy = sy + (ty - sy) * g.d * 1.15;
           const gr = g.r * M;
-          const ga = g.a * (f.L ? 0.6 : 1) * (1 + f.e * 0.9);
+          const ga = g.a * rayVis * (f.L ? 0.6 : 1) * (1 + f.e * 0.6);
           if (g.ring) {
             ctx.globalAlpha = Math.min(1, ga * 0.9);
             ctx.strokeStyle = `rgb(${pal[g.k]})`;
@@ -704,6 +782,7 @@ const ambientEngine = (() => {
             blit(ctx, sprite('bokeh', pal[g.k]), gx, gy, gr, ga);
           }
         }
+        const dustVis = lerp(0.20, 1.0, f.r);
         const damp = Math.pow(0.97, f.dt * 45);
         for (const d of st.dust) {
           d.vx = (d.vx + (Math.random() - 0.5) * f.dt * 0.02) * damp;
@@ -715,20 +794,24 @@ const ambientEngine = (() => {
           const x = (d.x - f.px * 0.04 * d.z) * w, y = (d.y - f.py * 0.04 * d.z) * h;
           const near = 1 - clamp(Math.hypot((x - sx) / w, (y - sy) / h) / 1.2, 0, 1);
           const tw = Math.pow(0.5 + 0.5 * Math.sin(f.t * d.tw * 2 + d.ph), 2.6);
-          blit(ctx, sprite('core', pal.c), x, y, lerp(1.2, 3.4, d.z), (0.12 + 0.6 * tw) * (0.45 + 0.55 * near) * lerp(0.4, 1, d.z) * f.m);
+          blit(ctx, sprite('core', pal.c), x, y, lerp(1.2, 3.4, d.z), (0.12 + 0.6 * tw) * (0.45 + 0.55 * near) * lerp(0.4, 1, d.z) * f.m * dustVis);
         }
-        for (const e of st.embers) {
+        const emberSpd = lerp(0.45, 1.0 + f.w * 1.05, f.r);
+        for (let i = 0; i < st.embers.length; i++) {
+          const e = st.embers[i];
           e.age += f.dt;
-          e.y -= e.vy * f.dt;
+          e.y -= e.vy * f.dt * emberSpd;
           e.x += Math.sin(f.t * 1.3 + e.ph) * 0.0006;
           if (e.age > e.life || e.y < -0.03) Object.assign(e, newEmber(false));
+          const vis = slotVis(i, st.embers.length, 1, f.r);
+          if (vis <= 0.01) continue;
           const flick = 0.7 + 0.3 * Math.sin(f.t * 9 + e.ph);
-          blit(ctx, sprite('core', pal.b), (e.x - f.px * 0.05) * w, (e.y - f.py * 0.05) * h, e.r * 3.4, bell(e.age / e.life) * flick * 0.85 * f.m);
+          blit(ctx, sprite('core', pal.b), (e.x - f.px * 0.05) * w, (e.y - f.py * 0.05) * h, e.r * 3.4, bell(e.age / e.life) * flick * 0.85 * f.m * vis);
         }
       },
     },
 
-    // 森翠绿 · 流萤秘境：林冠光斑 + 底部薄雾 + 真实闪烁节律的流萤（会被指针吸引、偶尔波浪式同步闪）+ 飘叶
+    // 森翠绿 · 流萤秘境：关闭时静谧林影偶有微光；开启后流萤成群苏醒同步闪烁
     forest: {
       init(hero) {
         return {
@@ -738,22 +821,34 @@ const ambientEngine = (() => {
           nextSync: rand(7, 13),
         };
       },
+      onWake(st) {
+        for (const fl of st.flies) {
+          fl.phase = (((-(time + fl.x * 0.9) / fl.period) % 1) + 1) % 1;
+        }
+        st.nextSync = rand(8, 14);
+      },
       draw(ctx, st, w, h, f) {
         const M = Math.max(w, h);
+        const canopyVis = lerp(0.22, 1.0, f.r);
         ctx.globalCompositeOperation = f.A;
-        blitE(ctx, sprite('haze', pal.b), w * 0.5, h * 1.02, w * 0.75, h * 0.22, (f.L ? 0.08 : 0.1) * (0.85 + 0.15 * Math.sin(f.t * 0.25)));
+        blitE(ctx, sprite('haze', pal.b), w * 0.5, h * 1.02, w * 0.75, h * 0.22, (f.L ? 0.08 : 0.1) * lerp(0.55, 1.0, f.r) * (0.85 + 0.15 * Math.sin(f.t * 0.25)));
         for (const c of st.canopy) {
           const br = Math.pow(0.5 + 0.5 * Math.sin(f.t * c.sp + c.ph), 1.5);
-          blit(ctx, sprite('bokeh', pal[c.k]), (c.x - f.px * 0.02) * w, (c.y - f.py * 0.02) * h, c.r * M, (f.L ? 0.07 : 0.09) * (0.35 + 0.65 * br));
+          blit(ctx, sprite('bokeh', pal[c.k]), (c.x - f.px * 0.02) * w, (c.y - f.py * 0.02) * h, c.r * M, (f.L ? 0.07 : 0.09) * canopyVis * (0.35 + 0.65 * br));
         }
-        st.nextSync -= f.dt * (1 + f.e * 6);
-        if (st.nextSync <= 0) {
-          for (const fl of st.flies) fl.phase = (((-(f.t + fl.x * 1.1) / fl.period) % 1) + 1) % 1;
-          st.nextSync = rand(9, 16);
+        if (f.r >= 0.45) {
+          st.nextSync -= f.dt * (1 + f.e * 6);
+          if (st.nextSync <= 0) {
+            for (const fl of st.flies) fl.phase = (((-(f.t + fl.x * 1.1) / fl.period) % 1) + 1) % 1;
+            st.nextSync = rand(9, 16);
+          }
         }
         const aspect = w / Math.max(1, h);
         const damp = Math.pow(0.985, f.dt * 45);
-        for (const fl of st.flies) {
+        const minFlies = f.hero ? 2 : 4;
+        const flyGlowGain = lerp(0.55, 1.0 + f.w * 0.35, f.r);
+        for (let i = 0; i < st.flies.length; i++) {
+          const fl = st.flies[i];
           const dx = fl.tx - fl.x, dy = fl.ty - fl.y;
           const dd = Math.hypot(dx, dy) || 1;
           if (dd < 0.03 || Math.random() < f.dt * 0.15) { fl.tx = rand(0.04, 0.96); fl.ty = rand(0.08, 0.94); }
@@ -775,27 +870,32 @@ const ambientEngine = (() => {
           if (vv > vmax) { fl.vx *= vmax / vv; fl.vy *= vmax / vv; }
           fl.x = clamp(fl.x + fl.vx * f.dt, 0.01, 0.99);
           fl.y = clamp(fl.y + fl.vy * f.dt, 0.02, 0.98);
+          const vis = slotVis(i, st.flies.length, minFlies, f.r);
+          if (vis <= 0.01) continue;
           const p = (((f.t / fl.period + fl.phase) % 1) + 1) % 1;
           const flash = p < 0.07 ? p / 0.07 : Math.exp(-(p - 0.07) * 6.5);
-          const glow = 0.14 + 0.86 * flash;
+          const glow = (0.14 + 0.86 * flash) * vis * flyGlowGain;
           const x = (fl.x - f.px * 0.03 * fl.z) * w, y = (fl.y - f.py * 0.03 * fl.z) * h;
           blit(ctx, sprite('glow', pal[fl.k]), x, y, fl.r * (6 + 6 * flash), glow * 0.55 * lerp(0.5, 1, fl.z) * (f.L ? 0.8 : 1) * (1 + f.e * 0.3));
           blit(ctx, sprite('core', pal.s), x, y, fl.r * 2.2, glow * lerp(0.55, 1, fl.z) * f.m);
         }
         ctx.globalCompositeOperation = 'source-over';
         const lspr = sprite('leaf', pal.b);
-        for (const lf of st.leaves) {
+        for (let i = 0; i < st.leaves.length; i++) {
+          const lf = st.leaves[i];
           lf.y += lf.vy * f.dt;
           lf.x += (lf.vx + Math.sin(f.t * 0.8 + lf.ph) * 0.012) * f.dt;
           lf.rot += lf.vr * f.dt;
           lf.tum += lf.vt * f.dt;
           if (lf.y > 1.08 || lf.x > 1.08) Object.assign(lf, newLeaf(false));
+          const vis = slotVis(i, st.leaves.length, 1, f.r);
+          if (vis <= 0.01) continue;
           const s = lf.size / 20;
           ctx.save();
           ctx.translate((lf.x - f.px * 0.05) * w, (lf.y - f.py * 0.05) * h);
           ctx.rotate(lf.rot);
           ctx.scale(s * (0.8 + 0.2 * Math.sin(lf.tum)), s * Math.max(0.2, Math.abs(Math.cos(lf.tum))));
-          ctx.globalAlpha = f.L ? 0.45 : 0.32;
+          ctx.globalAlpha = (f.L ? 0.45 : 0.32) * vis;
           ctx.drawImage(lspr, -24, -24, 48, 48);
           ctx.restore();
         }
@@ -1124,6 +1224,7 @@ const ambientEngine = (() => {
       t: time, dt, hero, ax, ay, px: ax - 0.5, py: ay - 0.5,
       pin: hero ? ptr.inHero : ptr.active,
       e: clamp(energy + hoverEnergy * (hero ? 0.55 : 0.18), 0, 1.5),
+      r: runLevel, w: wakeSurge,
       L: isLight, A: isLight ? 'source-over' : 'lighter', m: isLight ? 0.72 : 1,
     };
   }
@@ -1152,8 +1253,26 @@ const ambientEngine = (() => {
     lastDraw = now;
     if (needsResize) doResize();
 
+    const rTarget = heroRunning ? 1 : 0;
+    if (!runInited) {
+      runLevel = rTarget;
+      prevRunTarget = !!heroRunning;
+      runInited = true;
+    } else if (heroRunning && !prevRunTarget) {
+      wakeSurge = 1;
+      energy = Math.max(energy, 1.0);
+      pendingWakeStage = true;
+      pendingWakeHero = true;
+      prevRunTarget = true;
+    } else if (!heroRunning && prevRunTarget) {
+      prevRunTarget = false;
+    }
+    const rRate = rTarget > runLevel ? 2.2 : 1.4;
+    runLevel += (rTarget - runLevel) * (1 - Math.exp(-dt * rRate));
+    wakeSurge *= Math.exp(-dt * 1.15);
+
     const asleep = !!(heroCard && heroCard.classList.contains('is-asleep'));
-    const tempo = asleep ? 0.45 : heroRunning ? 1 : 0.68;
+    const tempo = lerp(0.32, 1.0, runLevel) * (asleep ? 0.55 : 1);
     const sdt = dt * tempo;
     time += sdt;
     energy *= Math.exp(-dt * 1.5);
@@ -1165,8 +1284,14 @@ const ambientEngine = (() => {
     ptr.hy += ((ptr.inHero ? ptr.thy : 0.5) - ptr.hy) * k;
 
     const impl = IMPL[scene] || IMPL.violet;
-    if (stageCtx && stageW > 0 && stageH > 0 && stageState) paint(stageCtx, stageW, stageH, impl, stageState, frameInfo(sdt, false));
-    if (heroCtx && heroW > 0 && heroH > 0 && heroState && activePage === 'dash') paint(heroCtx, heroW, heroH, impl, heroState, frameInfo(sdt, true));
+    if (stageCtx && stageW > 0 && stageH > 0 && stageState) {
+      if (pendingWakeStage) { pendingWakeStage = false; impl.onWake?.(stageState, stageW, stageH, false); }
+      paint(stageCtx, stageW, stageH, impl, stageState, frameInfo(sdt, false));
+    }
+    if (heroCtx && heroW > 0 && heroH > 0 && heroState && activePage === 'dash') {
+      if (pendingWakeHero) { pendingWakeHero = false; impl.onWake?.(heroState, heroW, heroH, true); }
+      paint(heroCtx, heroW, heroH, impl, heroState, frameInfo(sdt, true));
+    }
     if (clickCtx && clickW > 0 && clickH > 0) {
       if (clickBursts.length > 0) {
         drawClickBursts(clickCtx, clickW, clickH, dt);
@@ -1209,6 +1334,27 @@ const ambientEngine = (() => {
     needsResize = true;
     syncRunning();
   }
+  function setRunning(running, immediate = false) {
+    const on = !!running;
+    if (!runInited || immediate) {
+      runLevel = on ? 1 : 0;
+      prevRunTarget = on;
+      runInited = true;
+      if (immediate) {
+        wakeSurge = 0;
+        pendingWakeStage = false;
+        pendingWakeHero = false;
+      }
+      return;
+    }
+    if (on && !prevRunTarget) {
+      wakeSurge = 1;
+      energy = Math.max(energy, 1.0);
+      pendingWakeStage = true;
+      pendingWakeHero = true;
+    }
+    prevRunTarget = on;
+  }
   function resize() {
     needsResize = true;
     if (!rafId) doResize();
@@ -1224,7 +1370,7 @@ const ambientEngine = (() => {
     syncRunning();
   }
 
-  return { setScene, resize, syncRunning, burstAt };
+  return { setScene, setRunning, resize, syncRunning, burstAt };
 })();
 
 function activeSeedHex() {
@@ -1318,6 +1464,7 @@ function applyMaterialPalette(syncImmediate = false) {
   document.body.dataset.ambientScene = ambientScene;
   setText('ambient-scene-chip', AMBIENT_SCENE_META[ambientScene]?.label || '星云极光');
   ambientEngine.setScene(ambientScene, seed, !dark, !document.body.classList.contains('no-trans'));
+  syncFabTheme(ambientScene);
 
   const META = {
     auto: ['brightness_auto', '跟随系统'],
@@ -1504,34 +1651,281 @@ function polarWavePath(lobes, rBase, amp, phase = 0, steps = 144) {
   return pts.join(' ') + ' Z';
 }
 
-const FAB_TARGET_AMP = 2.45;
+let currentFabScene = 'violet';
+let currentFabRatio = 0;
+let fabTargetRatio = -1;
+let fabMorphRaf = 0;
+
+function setFabPathD(d) {
+  const fab = $('hero-fab-path');
+  const clip = $('hero-fab-clip-path');
+  const rim = $('hero-fab-rim');
+  if (fab) fab.setAttribute('d', d);
+  if (clip) clip.setAttribute('d', d);
+  if (rim) rim.setAttribute('d', d);
+}
+
+function fabShapePath(sc, ratio) {
+  const t = Math.max(0, ratio);
+  const steps = sc === 'amber' ? 192 : sc === 'sakura' ? 160 : sc === 'ocean' ? 96 : 128;
+  const pts = [];
+  for (let i = 0; i < steps; i++) {
+    const a = (i / steps) * Math.PI * 2;
+    let r;
+    if (sc === 'violet') {
+      r = (38.2 - 0.6 * t) + (5.6 - 0.2 * t) * Math.cos(4 * a) + (1.4 + 4.4 * t) * Math.cos(8 * a);
+    } else if (sc === 'jade') {
+      const rot = (Math.PI / 4) * t;
+      const u = a - rot;
+      const s = 38.5 + 0.7 * t;
+      const dSide = 43.2 + 3.6 * t;
+      const cu = Math.abs(Math.cos(u));
+      const su = Math.abs(Math.sin(u));
+      const dAxis = Math.max(cu, su);
+      const dDiag = (cu + su) / Math.SQRT2;
+      r = 1 / Math.pow(Math.pow(dAxis / s, 14) + Math.pow(dDiag / dSide, 14), 1 / 14);
+    } else if (sc === 'sakura') {
+      const sector = (Math.PI * 2) / 5;
+      const ang = ((a + Math.PI / 2 + sector / 2) % sector + sector) % sector;
+      const d = Math.abs(ang / sector - 0.5) * 2;
+      const petal = Math.pow(Math.max(0, 1 - d * d), 0.58);
+      const notch = Math.exp(-Math.pow(d / 0.145, 2)) * (0.20 + 0.10 * t);
+      r = (34.8 - 4.2 * t) + (9.8 + 9.2 * t) * Math.max(0, petal - notch);
+    } else if (sc === 'amber') {
+      const c12 = Math.max(-1, Math.min(1, Math.cos(12 * a)));
+      const tri12 = 1 - (2 / Math.PI) * Math.acos(c12);
+      const alt = 0.5 + 0.5 * Math.cos(6 * a);
+      r = (40.5 - 4.2 * t) + (2.6 + 6.4 * t) * Math.pow(tri12, 1.35) + (0.5 + 3.4 * t) * alt * Math.pow(tri12, 1.1);
+    } else if (sc === 'forest') {
+      const b = a + Math.PI / 4;
+      const leafBody = Math.pow(Math.abs(Math.cos(b)), 1.65);
+      r = (35.5 - 1.5 * t) + (10.5 + 4.8 * t) * leafBody + (1.4 * t) * Math.cos(6 * b);
+    } else {
+      r = (43.0 + 0.6 * t) + (2.6 * t) * Math.cos(3 * a - 0.4) + (1.7 * t) * Math.sin(5 * a + 0.8);
+    }
+    r = Math.max(26, Math.min(49.6, r));
+    const x = 50 + r * Math.cos(a);
+    const y = 50 + r * Math.sin(a);
+    pts.push((i === 0 ? 'M' : 'L') + x.toFixed(2) + ',' + y.toFixed(2));
+  }
+  return pts.join(' ') + ' Z';
+}
+
+function buildThemeFabDefs(sc) {
+  const playGrad = '<linearGradient id="fab-grad-play" x1="15%" y1="10%" x2="88%" y2="92%">'
+    + '<stop offset="0%" stop-color="color-mix(in srgb, var(--md-primary-container) 86%, #ffffff 14%)"/>'
+    + '<stop offset="58%" stop-color="var(--md-primary-container)"/>'
+    + '<stop offset="100%" stop-color="var(--md-secondary-container)"/>'
+    + '</linearGradient>';
+  if (sc === 'sakura' || sc === 'amber') {
+    const cx = sc === 'sakura' ? '44%' : '50%';
+    const cy = sc === 'sakura' ? '40%' : '50%';
+    return playGrad
+      + `<radialGradient id="fab-grad-stop" cx="${cx}" cy="${cy}" r="62%">`
+      + '<stop offset="0%" stop-color="color-mix(in srgb, var(--md-fab-bg) 72%, #ffffff 28%)"/>'
+      + '<stop offset="55%" stop-color="var(--md-fab-bg)"/>'
+      + '<stop offset="100%" stop-color="color-mix(in srgb, var(--md-fab-bg) 76%, #000000 24%)"/>'
+      + '</radialGradient>';
+  }
+  return playGrad
+    + '<linearGradient id="fab-grad-stop" x1="14%" y1="12%" x2="88%" y2="90%">'
+    + '<stop offset="0%" stop-color="color-mix(in srgb, var(--md-fab-bg) 76%, #ffffff 24%)"/>'
+    + '<stop offset="52%" stop-color="var(--md-fab-bg)"/>'
+    + '<stop offset="100%" stop-color="color-mix(in srgb, var(--md-fab-bg) 78%, #000000 22%)"/>'
+    + '</linearGradient>';
+}
+
+function buildThemeFabArt(sc) {
+  if (sc === 'violet') {
+    let ticks = '';
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const x1 = (50 + 28 * Math.cos(a)).toFixed(1), y1 = (50 + 28 * Math.sin(a)).toFixed(1);
+      const x2 = (50 + 36 * Math.cos(a)).toFixed(1), y2 = (50 + 36 * Math.sin(a)).toFixed(1);
+      ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgba(255,255,255,0.42)" stroke-width="1.2" stroke-linecap="round"/>`;
+    }
+    return '<circle cx="50" cy="50" r="29" fill="none" stroke="rgba(255,255,255,0.32)" stroke-width="1" stroke-dasharray="3 4"/>'
+      + '<path d="M50,23 L57,43 L77,50 L57,57 L50,77 L43,57 L23,50 L43,43 Z" fill="rgba(255,255,255,0.10)" stroke="rgba(255,255,255,0.34)" stroke-width="0.9"/>'
+      + ticks;
+  }
+  if (sc === 'ocean') {
+    return '<g class="fab-ocean-level">'
+      + '<g class="fab-ocean-wave-back"><path d="M-20,54 Q5,44 30,54 T80,54 T130,54 T180,54 T230,54 T280,54 L280,115 L-20,115 Z" fill="var(--md-primary)" fill-opacity="0.28"/></g>'
+      + '<g class="fab-ocean-wave-front"><path d="M-20,60 Q5,50 30,60 T80,60 T130,60 T180,60 T230,60 T280,60 L280,115 L-20,115 Z" fill="rgba(255,255,255,0.24)"/></g>'
+      + '</g>'
+      + '<ellipse cx="36" cy="24" rx="16" ry="7" transform="rotate(-24 36 24)" fill="rgba(255,255,255,0.22)"/>';
+  }
+  if (sc === 'jade') {
+    const oct = (r, rot) => {
+      const pts = [];
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + rot;
+        pts.push((50 + r * Math.cos(a)).toFixed(1) + ',' + (50 + r * Math.sin(a)).toFixed(1));
+      }
+      return 'M' + pts.join(' L') + ' Z';
+    };
+    return `<path d="${oct(33, Math.PI / 8)}" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.36)" stroke-width="1"/>`
+      + `<path d="${oct(24, 0)}" fill="none" stroke="rgba(255,255,255,0.24)" stroke-width="0.9"/>`
+      + '<line x1="20" y1="20" x2="34" y2="34" stroke="rgba(255,255,255,0.34)" stroke-width="1.1"/>'
+      + '<line x1="80" y1="20" x2="66" y2="34" stroke="rgba(255,255,255,0.34)" stroke-width="1.1"/>'
+      + '<line x1="20" y1="80" x2="34" y2="66" stroke="rgba(255,255,255,0.34)" stroke-width="1.1"/>'
+      + '<line x1="80" y1="80" x2="66" y2="66" stroke="rgba(255,255,255,0.34)" stroke-width="1.1"/>';
+  }
+  if (sc === 'sakura') {
+    let veins = '';
+    let stamens = '';
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + (i / 5) * Math.PI * 2;
+      const x1 = (50 + 13 * Math.cos(a)).toFixed(1), y1 = (50 + 13 * Math.sin(a)).toFixed(1);
+      const x2 = (50 + 34 * Math.cos(a)).toFixed(1), y2 = (50 + 34 * Math.sin(a)).toFixed(1);
+      veins += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgba(255,255,255,0.40)" stroke-width="1.25" stroke-linecap="round"/>`;
+      const sa = a + Math.PI / 5;
+      const sx = (50 + 19.5 * Math.cos(sa)).toFixed(1), sy = (50 + 19.5 * Math.sin(sa)).toFixed(1);
+      stamens += `<circle cx="${sx}" cy="${sy}" r="1.8" fill="#fde68a" opacity="0.9"/>`;
+    }
+    return '<circle cx="50" cy="50" r="15" fill="rgba(255,255,255,0.14)"/>' + veins + stamens;
+  }
+  if (sc === 'amber') {
+    let ticks = '';
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const r1 = i % 2 === 0 ? 24 : 26.5;
+      const x1 = (50 + r1 * Math.cos(a)).toFixed(1), y1 = (50 + r1 * Math.sin(a)).toFixed(1);
+      const x2 = (50 + 32.5 * Math.cos(a)).toFixed(1), y2 = (50 + 32.5 * Math.sin(a)).toFixed(1);
+      ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgba(255,255,255,0.46)" stroke-width="${i % 2 === 0 ? '1.35' : '0.9'}" stroke-linecap="round"/>`;
+    }
+    return '<circle cx="50" cy="50" r="32.5" fill="none" stroke="rgba(255,255,255,0.34)" stroke-width="1"/>'
+      + '<circle cx="50" cy="50" r="22" fill="rgba(255,255,255,0.10)" stroke="rgba(255,255,255,0.24)" stroke-width="0.9"/>'
+      + ticks;
+  }
+  if (sc === 'forest') {
+    return '<line x1="21" y1="79" x2="79" y2="21" stroke="rgba(255,255,255,0.44)" stroke-width="1.5" stroke-linecap="round"/>'
+      + '<path d="M34,66 Q33,52 44,44 M34,66 Q48,67 56,56" fill="none" stroke="rgba(255,255,255,0.34)" stroke-width="1.15" stroke-linecap="round"/>'
+      + '<path d="M47,53 Q46,40 56,33 M47,53 Q60,54 67,44" fill="none" stroke="rgba(255,255,255,0.34)" stroke-width="1.15" stroke-linecap="round"/>'
+      + '<path d="M60,40 Q59,30 67,25 M60,40 Q70,41 75,33" fill="none" stroke="rgba(255,255,255,0.30)" stroke-width="1.1" stroke-linecap="round"/>';
+  }
+  return '';
+}
+
+function buildThemeRingSvg(sc) {
+  if (sc === 'violet') {
+    const star = (cx, cy, r) => `M${cx},${(cy - r).toFixed(1)} L${(cx + r * 0.34).toFixed(1)},${(cy - r * 0.34).toFixed(1)} L${(cx + r).toFixed(1)},${cy} L${(cx + r * 0.34).toFixed(1)},${(cy + r * 0.34).toFixed(1)} L${cx},${(cy + r).toFixed(1)} L${(cx - r * 0.34).toFixed(1)},${(cy + r * 0.34).toFixed(1)} L${(cx - r).toFixed(1)},${cy} L${(cx - r * 0.34).toFixed(1)},${(cy - r * 0.34).toFixed(1)} Z`;
+    return '<ellipse cx="50" cy="50" rx="48.5" ry="26" transform="rotate(-26 50 50)" fill="none" stroke="var(--md-primary)" stroke-width="1.45" stroke-opacity="0.78"/>'
+      + '<ellipse cx="50" cy="50" rx="47.5" ry="22" transform="rotate(32 50 50)" fill="none" stroke="var(--md-primary)" stroke-width="1.05" stroke-dasharray="4 4" stroke-opacity="0.54"/>'
+      + `<path d="${star(93.6, 28.8, 4.4)}" fill="var(--md-primary)" opacity="0.96"/>`
+      + `<path d="${star(6.4, 71.2, 3.6)}" fill="var(--md-primary)" opacity="0.86"/>`;
+  }
+  if (sc === 'ocean') {
+    return '<circle cx="50" cy="50" r="42" fill="none" stroke="var(--md-primary)" stroke-width="1.15" stroke-dasharray="5 5" stroke-opacity="0.46"/>'
+      + '<circle class="fab-ocean-r1" cx="50" cy="50" r="44" fill="none" stroke="var(--md-primary)" stroke-width="1.85" stroke-opacity="0.82"/>'
+      + '<circle class="fab-ocean-r2" cx="50" cy="50" r="44" fill="none" stroke="var(--md-primary)" stroke-width="1.45" stroke-opacity="0.70"/>';
+  }
+  if (sc === 'jade') {
+    return '<polygon points="50,3 97,50 50,97 3,50" fill="none" stroke="var(--md-primary)" stroke-width="0.95" stroke-opacity="0.34"/>'
+      + '<path d="M40,12 L50,2 L60,12 M88,40 L98,50 L88,60 M60,88 L50,98 L40,88 M12,60 L2,50 L12,40" fill="none" stroke="var(--md-primary)" stroke-width="2.1" stroke-linecap="square" stroke-opacity="0.86"/>'
+      + '<circle cx="50" cy="8.5" r="2.1" fill="var(--md-primary)" opacity="0.92"/>'
+      + '<circle cx="91.5" cy="50" r="2.1" fill="var(--md-primary)" opacity="0.92"/>'
+      + '<circle cx="50" cy="91.5" r="2.1" fill="var(--md-primary)" opacity="0.92"/>'
+      + '<circle cx="8.5" cy="50" r="2.1" fill="var(--md-primary)" opacity="0.92"/>';
+  }
+  if (sc === 'sakura') {
+    const miniPetal = (cx, cy, ang, s) =>
+      `<path d="M0,${(-5.5 * s).toFixed(1)} C${(3.8 * s).toFixed(1)},${(-4.2 * s).toFixed(1)} ${(4.6 * s).toFixed(1)},${(1.8 * s).toFixed(1)} 0,${(5.6 * s).toFixed(1)} C${(-4.6 * s).toFixed(1)},${(1.8 * s).toFixed(1)} ${(-3.8 * s).toFixed(1)},${(-4.2 * s).toFixed(1)} 0,${(-5.5 * s).toFixed(1)} M${(-1.2 * s).toFixed(1)},${(-4.8 * s).toFixed(1)} L0,${(-2.6 * s).toFixed(1)} L${(1.2 * s).toFixed(1)},${(-4.8 * s).toFixed(1)}" transform="translate(${cx} ${cy}) rotate(${ang})" fill="var(--md-primary)" fill-opacity="0.88"/>`;
+    return '<circle cx="50" cy="50" r="44.5" fill="none" stroke="var(--md-primary)" stroke-width="1.05" stroke-dasharray="2 6" stroke-linecap="round" stroke-opacity="0.46"/>'
+      + miniPetal(89.5, 29, 42, 1.05)
+      + miniPetal(21, 84, 165, 0.92)
+      + miniPetal(19, 17, -48, 0.85);
+  }
+  if (sc === 'amber') {
+    return '<circle cx="50" cy="50" r="44.8" fill="none" stroke="var(--md-primary)" stroke-width="1.7" stroke-dasharray="3.2 5.4" stroke-linecap="round" stroke-opacity="0.84"/>'
+      + '<polygon points="50,1.2 46.8,7.6 53.2,7.6" fill="var(--md-primary)" opacity="0.95"/>'
+      + '<polygon points="98.8,50 92.4,46.8 92.4,53.2" fill="var(--md-primary)" opacity="0.95"/>'
+      + '<polygon points="50,98.8 46.8,92.4 53.2,92.4" fill="var(--md-primary)" opacity="0.95"/>'
+      + '<polygon points="1.2,50 7.6,46.8 7.6,53.2" fill="var(--md-primary)" opacity="0.95"/>'
+      + '<circle cx="82.2" cy="17.8" r="2.1" fill="var(--md-primary)" opacity="0.85"/>'
+      + '<circle cx="82.2" cy="82.2" r="2.1" fill="var(--md-primary)" opacity="0.85"/>'
+      + '<circle cx="17.8" cy="82.2" r="2.1" fill="var(--md-primary)" opacity="0.85"/>'
+      + '<circle cx="17.8" cy="17.8" r="2.1" fill="var(--md-primary)" opacity="0.85"/>';
+  }
+  if (sc === 'forest') {
+    const ff = (cls, cx, cy, r) =>
+      `<g class="${cls}"><circle cx="${cx}" cy="${cy}" r="${(r * 2.5).toFixed(1)}" fill="#facc15" opacity="0.28"/><circle cx="${cx}" cy="${cy}" r="${r}" fill="#fef08a" opacity="0.98"/></g>`;
+    return '<path d="M16,22 A43.5,43.5 0 0 1 83,24" fill="none" stroke="var(--md-primary)" stroke-width="1.35" stroke-linecap="round" stroke-opacity="0.58"/>'
+      + '<path d="M84,78 A43.5,43.5 0 0 1 17,76" fill="none" stroke="var(--md-primary)" stroke-width="1.35" stroke-linecap="round" stroke-opacity="0.58"/>'
+      + ff('fab-ff-a', 91, 44, 2.5)
+      + ff('fab-ff-b', 22, 84, 2.2)
+      + ff('fab-ff-a', 28, 12, 1.9)
+      + ff('fab-ff-b', 76, 86, 2.0);
+  }
+  return '';
+}
+
+function buildThemeGlyphs(sc) {
+  let playHtml = '<path d="M8.5 6.3c0-1.1 1.2-1.8 2.2-1.2l9.2 5.7c.9.6.9 1.9 0 2.4l-9.2 5.7c-1 .6-2.2-.1-2.2-1.2V6.3Z" fill="currentColor"/>';
+  let pauseHtml = '<rect x="6.5" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/><rect x="13.7" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/>';
+  if (sc === 'violet') {
+    playHtml = '<path d="M7.6 5.2L20 12L7.6 18.8L10.2 12Z" fill="currentColor"/>';
+    pauseHtml = '<rect x="6.6" y="5.4" width="3.6" height="13.2" rx="0.9" fill="currentColor"/><rect x="13.8" y="5.4" width="3.6" height="13.2" rx="0.9" fill="currentColor"/>';
+  } else if (sc === 'ocean') {
+    playHtml = '<path d="M8.4 6.6c0-1.3 1.4-2.1 2.5-1.4l8.6 5.4c1.1.7 1.1 2.1 0 2.8l-8.6 5.4c-1.1.7-2.5-.1-2.5-1.4V6.6Z" fill="currentColor"/>';
+    pauseHtml = '<rect x="6.2" y="5.4" width="4.4" height="13.2" rx="2.2" fill="currentColor"/><rect x="13.4" y="5.4" width="4.4" height="13.2" rx="2.2" fill="currentColor"/>';
+  } else if (sc === 'jade') {
+    playHtml = '<polygon points="8,5.4 19.6,12 8,18.6" fill="currentColor"/>';
+    pauseHtml = '<rect x="7" y="5.2" width="3.2" height="13.6" rx="0.5" fill="currentColor"/><rect x="13.8" y="5.2" width="3.2" height="13.6" rx="0.5" fill="currentColor"/>';
+  } else if (sc === 'sakura') {
+    playHtml = '<path d="M8.6 6.8C8.6 5.5 10.1 4.8 11.2 5.5Q16.2 8.4 19.2 11.1C19.8 11.6 19.8 12.4 19.2 12.9Q16.2 15.6 11.2 18.5C10.1 19.2 8.6 18.5 8.6 17.2Z" fill="currentColor"/>';
+    pauseHtml = '<rect x="7" y="5.6" width="3.2" height="12.8" rx="1.6" fill="currentColor"/><rect x="13.8" y="5.6" width="3.2" height="12.8" rx="1.6" fill="currentColor"/>';
+  } else if (sc === 'amber') {
+    playHtml = '<path d="M7.8 5.2L20.2 12L7.8 18.8L9.6 12Z" fill="currentColor"/>';
+    pauseHtml = '<rect x="6.2" y="5.2" width="4.1" height="13.6" rx="1.1" fill="currentColor"/><rect x="13.7" y="5.2" width="4.1" height="13.6" rx="1.1" fill="currentColor"/>';
+  } else if (sc === 'forest') {
+    playHtml = '<path d="M8.4 6.5c0-1.1 1.2-1.8 2.2-1.2C14.8 7.4 18.2 9.8 19.6 11.3c.5.5.5 1 0 1.4-1.4 1.5-4.8 3.9-9 6-1 .5-2.2-.2-2.2-1.3V6.5Z" fill="currentColor"/>';
+    pauseHtml = '<rect x="6.6" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/><rect x="13.6" y="5.5" width="3.8" height="13" rx="1.9" fill="currentColor"/>';
+  }
+  const gp = $('hero-glyph-play');
+  const gs = $('hero-glyph-pause');
+  if (gp) gp.innerHTML = playHtml;
+  if (gs) gs.innerHTML = pauseHtml;
+}
+
+function syncFabTheme(scene) {
+  currentFabScene = scene || 'violet';
+  setFabPathD(fabShapePath(currentFabScene, currentFabRatio));
+  const svg = $('hero-fab-svg');
+  if (svg && svg.dataset.scene !== currentFabScene) {
+    svg.dataset.scene = currentFabScene;
+    const defs = $('hero-fab-defs');
+    const art = $('hero-fab-art');
+    if (defs) defs.innerHTML = buildThemeFabDefs(currentFabScene);
+    if (art) art.innerHTML = buildThemeFabArt(currentFabScene);
+    buildThemeGlyphs(currentFabScene);
+  }
+  const ring = $('hero-fab-ring-svg');
+  if (ring && ring.dataset.scene !== currentFabScene) {
+    ring.dataset.scene = currentFabScene;
+    ring.innerHTML = buildThemeRingSvg(currentFabScene);
+  }
+}
 
 function initExpressiveShapes() {
   const wave = $('hero-wave-path');
   const clover = $('hero-clover-path');
-  const fab = $('hero-fab-path');
   if (wave) wave.setAttribute('d', polarWavePath(10, 45.4, 3.2, 0, 96));
   if (clover) clover.setAttribute('d', polarWavePath(4, 41.5, 6.8, Math.PI / 4, 72));
-  if (fab) fab.setAttribute('d', polarWavePath(12, 42.5, 0, 0, 96));
+  setFabPathD(fabShapePath(currentFabScene, currentFabRatio));
 }
 
-let currentFabAmp = 0;
-let fabTargetAmp = -1;
-let fabMorphRaf = 0;
-
-function morphFabAmp(targetAmp, immediate = false) {
-  const fab = $('hero-fab-path');
-  if (!fab) return;
-  if (Math.abs(targetAmp - fabTargetAmp) < 0.01 && !immediate) return;
-  fabTargetAmp = targetAmp;
+function morphFabRatio(targetRatio, immediate = false) {
+  if (!$('hero-fab-path')) return;
+  if (Math.abs(targetRatio - fabTargetRatio) < 0.01 && !immediate) return;
+  fabTargetRatio = targetRatio;
   if (fabMorphRaf) cancelAnimationFrame(fabMorphRaf);
   if (immediate || document.body.classList.contains('no-trans')) {
-    currentFabAmp = targetAmp;
-    const rBase = 42.2 + (currentFabAmp / FAB_TARGET_AMP) * 2.5;
-    fab.setAttribute('d', polarWavePath(12, rBase, currentFabAmp, 0, 96));
+    currentFabRatio = targetRatio;
+    setFabPathD(fabShapePath(currentFabScene, currentFabRatio));
     return;
   }
-  const startAmp = currentFabAmp;
+  const startRatio = currentFabRatio;
   const startT = performance.now();
   const dur = 460;
   const easeOutBack = (t) => {
@@ -1541,12 +1935,12 @@ function morphFabAmp(targetAmp, immediate = false) {
   function step(now) {
     const raw = Math.min(1, (now - startT) / dur);
     const k = easeOutBack(raw);
-    currentFabAmp = Math.max(0, startAmp + (targetAmp - startAmp) * k);
-    const rBase = 42.2 + Math.min(1.15, currentFabAmp / FAB_TARGET_AMP) * 2.5;
-    fab.setAttribute('d', polarWavePath(12, rBase, currentFabAmp, 0, 96));
+    currentFabRatio = Math.max(0, startRatio + (targetRatio - startRatio) * k);
+    setFabPathD(fabShapePath(currentFabScene, currentFabRatio));
     if (raw < 1) fabMorphRaf = requestAnimationFrame(step);
     else {
-      currentFabAmp = targetAmp;
+      currentFabRatio = targetRatio;
+      setFabPathD(fabShapePath(currentFabScene, currentFabRatio));
       fabMorphRaf = 0;
     }
   }
@@ -1703,6 +2097,7 @@ function syncHeroBtn(immediate = false) {
   const card = $('hero-card');
   if (!btn) return;
   const active = heroRunning || heroBusy;
+  const initialSync = !heroStateInited;
   if (card) card.classList.toggle('is-running', active);
   if (heroStateInited && prevHeroRunning !== heroRunning && !immediate) {
     const clover = document.querySelector('.clover-badge');
@@ -1715,16 +2110,17 @@ function syncHeroBtn(immediate = false) {
   }
   heroStateInited = true;
   prevHeroRunning = heroRunning;
+  ambientEngine.setRunning(heroRunning, initialSync || immediate);
 
   if (heroBusy) {
     btn.className = 'hero-toggle busy';
     btn.title = '正在执行操作…';
-    morphFabAmp(FAB_TARGET_AMP, immediate);
+    morphFabRatio(1, immediate);
     return;
   }
   btn.className = 'hero-toggle ' + (heroRunning ? 'stop' : 'play');
   btn.title = heroRunning ? '服务正在运行 · 点击全部停止' : '服务已停止 · 点击全部启动';
-  morphFabAmp(heroRunning ? FAB_TARGET_AMP : 0, immediate);
+  morphFabRatio(heroRunning ? 1 : 0, immediate);
 }
 
 function updatePortLabels(ports, appName, companionName) {
