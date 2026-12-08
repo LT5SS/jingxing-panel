@@ -3184,7 +3184,7 @@ $('opt-ambient')?.addEventListener('click', () => {
   toast(ambientMotion ? '已开启主题环境动效' : '已切换为安静静态模式');
 });
 
-let appVersion = '1.5.0';
+let appVersion = '1.5.1';
 let updateBusy = false;
 
 function setVersionText(ver) {

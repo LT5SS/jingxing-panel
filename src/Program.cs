@@ -1474,6 +1474,13 @@ internal sealed class MainForm : Form
             {
                 _timer.Tick += (_, _) => PushStatus();
                 _timer.Start();
+                _ = Task.Delay(1500).ContinueWith(_ =>
+                {
+                    if (IsDisposed) return;
+                    var prevErr = Updater.ConsumePreviousUpdateError();
+                    if (!string.IsNullOrWhiteSpace(prevErr))
+                        PostUiJson(new { type = "updateError", text = prevErr });
+                });
                 _ = Task.Delay(5000).ContinueWith(_ => { if (!IsDisposed) CheckUpdateAsync(silent: true); });
             }
         }
@@ -1967,11 +1974,20 @@ internal sealed class MainForm : Form
         {
             _reallyExit = true;
             _timer.Stop();
-            if (_tray != null) _tray.Visible = false;
+            if (_tray != null)
+            {
+                _tray.Visible = false;
+                _tray.Dispose();
+            }
+            try { if (_web != null && !_web.IsDisposed) _web.Dispose(); } catch { }
             Program.ReleaseMutexForUpdate();
             Close();
+            _ = Task.Delay(1500).ContinueWith(_ => { try { Environment.Exit(0); } catch { } });
         }
-        catch { }
+        catch
+        {
+            try { Environment.Exit(0); } catch { }
+        }
     }
 
     private string RunWithProgress(string action, Func<Action<string, int>, string> job)

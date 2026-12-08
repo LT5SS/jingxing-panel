@@ -56,7 +56,7 @@ internal static class Updater
     private static HttpClient CreateClient(TimeSpan timeout)
     {
         var c = new HttpClient { Timeout = timeout };
-        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", "1.5.0"));
+        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", "1.5.1"));
         c.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return c;
     }
@@ -76,7 +76,7 @@ internal static class Updater
             if (v != null) return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
         catch { }
-        return "1.5.0";
+        return "1.5.1";
     }
 
     public static bool IsNewer(string remoteTag, string currentVer)
@@ -100,22 +100,67 @@ internal static class Updater
     {
         try
         {
+            var cacheDir = Path.Combine(AppContext.BaseDirectory, "cache");
+            var legacyStaged = Path.Combine(cacheDir, "JingXingPanel.update.exe");
+            if (File.Exists(legacyStaged))
+            {
+                try { File.Delete(legacyStaged); } catch { }
+            }
+            var legacyScript = Path.Combine(cacheDir, "apply-update.ps1");
+            if (File.Exists(legacyScript))
+            {
+                try { File.Delete(legacyScript); } catch { }
+            }
+
             var exe = Environment.ProcessPath;
             if (!string.IsNullOrWhiteSpace(exe))
             {
-                var bak = exe + ".bak";
-                if (File.Exists(bak))
+                foreach (var oldFile in new[] { exe + ".bak", exe + ".new.part" })
                 {
-                    try { File.Delete(bak); } catch { }
+                    if (File.Exists(oldFile))
+                    {
+                        try { File.Delete(oldFile); } catch { }
+                    }
                 }
-            }
-            var staged = Path.Combine(AppContext.BaseDirectory, "cache", "JingXingPanel.update.exe");
-            if (File.Exists(staged))
-            {
-                try { File.Delete(staged); } catch { }
+
+                var staged = exe + ".new";
+                var meta = exe + ".new.meta";
+                string metaVer = "";
+                try
+                {
+                    if (File.Exists(meta))
+                    {
+                        var node = JsonNode.Parse(File.ReadAllText(meta, Encoding.UTF8));
+                        metaVer = node?["version"]?.ToString() ?? "";
+                    }
+                }
+                catch { }
+
+                // 仅当 .new 不存在对应元信息或版本不再高于当前版本时清理；高版本已校验安装包保留以复用。
+                if (string.IsNullOrWhiteSpace(metaVer) || !IsNewer(metaVer, CurrentVersion))
+                {
+                    if (File.Exists(staged)) { try { File.Delete(staged); } catch { } }
+                    if (File.Exists(meta)) { try { File.Delete(meta); } catch { } }
+                }
             }
         }
         catch { }
+    }
+
+    public static string ConsumePreviousUpdateError()
+    {
+        try
+        {
+            var failFile = Path.Combine(AppContext.BaseDirectory, "cache", "update-failed.txt");
+            if (!File.Exists(failFile)) return null;
+            var msg = File.ReadAllText(failFile, Encoding.UTF8).Trim();
+            try { File.Delete(failFile); } catch { }
+            return string.IsNullOrWhiteSpace(msg) ? null : msg;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static async Task<UpdateCheckResult> CheckLatestAsync(CancellationToken ct = default)
@@ -276,12 +321,52 @@ internal static class Updater
         }
     }
 
+    private static async Task<(bool Ok, string ActualSha256, string Error)> ValidateStagedFileAsync(
+        string filePath,
+        long expectedSize,
+        string expectedDigest)
+    {
+        var fi = new FileInfo(filePath);
+        if (!fi.Exists || fi.Length < 1_000_000 || (expectedSize > 0 && fi.Length != expectedSize))
+        {
+            return (false, "", "安装包校验失败，请重试或点击 Releases 手动下载");
+        }
+
+        var header = new byte[2];
+        using (var checkFs = File.OpenRead(filePath))
+        {
+            if (checkFs.Read(header, 0, 2) < 2 || header[0] != 0x4D || header[1] != 0x5A)
+            {
+                return (false, "", "安装包格式校验失败，请重试或点击 Releases 手动下载");
+            }
+        }
+
+        string actualHex;
+        using (var shaFs = File.OpenRead(filePath))
+        {
+            var hash = await SHA256.HashDataAsync(shaFs).ConfigureAwait(false);
+            actualHex = Convert.ToHexString(hash);
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedDigest) &&
+            expectedDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        {
+            var expectedHex = expectedDigest.Substring("sha256:".Length).Trim();
+            if (!actualHex.Equals(expectedHex, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, actualHex, "安装包 SHA256 校验失败，请重试或点击 Releases 手动下载");
+            }
+        }
+
+        return (true, actualHex, "");
+    }
+
     public static async Task<(bool Ok, string Message, string StagedPath)> DownloadAndStageAsync(Action<string, int> report)
     {
         if (Interlocked.Exchange(ref _downloading, 1) != 0)
             return (false, "更新正在进行中", null);
 
-        string stagedPath = null;
+        string partPath = null;
         try
         {
             var exePath = Environment.ProcessPath;
@@ -320,10 +405,39 @@ internal static class Updater
 
             var cacheDir = Path.Combine(AppContext.BaseDirectory, "cache");
             Directory.CreateDirectory(cacheDir);
-            stagedPath = Path.Combine(cacheDir, "JingXingPanel.update.exe");
-            if (File.Exists(stagedPath))
+            var stagedPath = exePath + ".new";
+            var metaPath = exePath + ".new.meta";
+            partPath = stagedPath + ".part";
+
+            // 若同目录已有对应版本且通过校验的 .new 文件，直接复用，避免重复下载
+            if (File.Exists(stagedPath) && File.Exists(metaPath))
             {
-                try { File.Delete(stagedPath); } catch { }
+                try
+                {
+                    var metaNode = JsonNode.Parse(await File.ReadAllTextAsync(metaPath, Encoding.UTF8).ConfigureAwait(false));
+                    var cachedVer = metaNode?["version"]?.ToString() ?? "";
+                    var cachedSize = metaNode?["size"]?.GetValue<long>() ?? 0;
+                    var cachedSha = metaNode?["sha256"]?.ToString() ?? "";
+                    if (string.Equals(cachedVer, latest.LatestVersion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var expectedDigest = !string.IsNullOrWhiteSpace(latest.AssetDigest)
+                            ? latest.AssetDigest
+                            : (!string.IsNullOrWhiteSpace(cachedSha) ? "sha256:" + cachedSha : "");
+                        var expectedSize = latest.AssetSize > 0 ? latest.AssetSize : cachedSize;
+                        var (cacheValid, _, _) = await ValidateStagedFileAsync(stagedPath, expectedSize, expectedDigest).ConfigureAwait(false);
+                        if (cacheValid && (latest.AssetSize <= 0 || cachedSize <= 0 || new FileInfo(stagedPath).Length == cachedSize))
+                        {
+                            report?.Invoke($"检测到已下载的 v{latest.LatestVersion} 安装包，校验通过，正在应用更新…", 98);
+                            return (true, "已就绪，正在重启并应用更新…", stagedPath);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (File.Exists(partPath))
+            {
+                try { File.Delete(partPath); } catch { }
             }
 
             using var dlClient = CreateClient(TimeSpan.FromMinutes(3));
@@ -340,7 +454,7 @@ internal static class Updater
             var lastTick = Environment.TickCount64;
 
             using (var net = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
-            using (var fs = new FileStream(stagedPath, FileMode.Create, FileAccess.Write, FileShare.None, 32 * 1024, true))
+            using (var fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 32 * 1024, true))
             {
                 while (true)
                 {
@@ -369,49 +483,39 @@ internal static class Updater
             }
 
             report?.Invoke("正在校验安装包完整性…", 97);
-            var fi = new FileInfo(stagedPath);
-            if (!fi.Exists || fi.Length < 1_000_000 ||
-                (totalBytes > 0 && fi.Length != totalBytes) ||
-                (latest.AssetSize > 0 && fi.Length != latest.AssetSize))
+            var expectedTotal = totalBytes > 0 ? totalBytes : latest.AssetSize;
+            var (ok, actualSha256, valErr) = await ValidateStagedFileAsync(partPath, expectedTotal, latest.AssetDigest).ConfigureAwait(false);
+            if (!ok || (latest.AssetSize > 0 && new FileInfo(partPath).Length != latest.AssetSize))
+            {
+                try { File.Delete(partPath); } catch { }
+                return (false, string.IsNullOrEmpty(valErr) ? "安装包校验失败，请重试或点击 Releases 手动下载" : valErr, null);
+            }
+
+            if (File.Exists(stagedPath))
             {
                 try { File.Delete(stagedPath); } catch { }
-                return (false, "安装包校验失败，请重试或点击 Releases 手动下载", null);
             }
+            File.Move(partPath, stagedPath, overwrite: true);
 
-            var header = new byte[2];
-            using (var checkFs = File.OpenRead(stagedPath))
+            var metaObj = new JsonObject
             {
-                if (checkFs.Read(header, 0, 2) < 2 || header[0] != 0x4D || header[1] != 0x5A)
-                {
-                    try { checkFs.Dispose(); File.Delete(stagedPath); } catch { }
-                    return (false, "安装包格式校验失败，请重试或点击 Releases 手动下载", null);
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(latest.AssetDigest) &&
-                latest.AssetDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-            {
-                var expectedHex = latest.AssetDigest.Substring("sha256:".Length).Trim();
-                using var shaFs = File.OpenRead(stagedPath);
-                var hash = await SHA256.HashDataAsync(shaFs).ConfigureAwait(false);
-                var actualHex = Convert.ToHexString(hash);
-                if (!actualHex.Equals(expectedHex, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { shaFs.Dispose(); File.Delete(stagedPath); } catch { }
-                    return (false, "安装包 SHA256 校验失败，请重试或点击 Releases 手动下载", null);
-                }
-            }
+                ["version"] = latest.LatestVersion,
+                ["size"] = new FileInfo(stagedPath).Length,
+                ["sha256"] = actualSha256,
+                ["downloadedAt"] = DateTimeOffset.UtcNow.ToString("O"),
+            };
+            await File.WriteAllTextAsync(metaPath, metaObj.ToJsonString(ConfigStore.JsonOpts), Encoding.UTF8).ConfigureAwait(false);
 
             return (true, "下载完成，正在重启并应用更新…", stagedPath);
         }
         catch (TaskCanceledException)
         {
-            try { if (stagedPath != null && File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
+            try { if (partPath != null && File.Exists(partPath)) File.Delete(partPath); } catch { }
             return (false, "下载超时，请重试或点击 Releases 手动下载", null);
         }
         catch (Exception ex)
         {
-            try { if (stagedPath != null && File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
+            try { if (partPath != null && File.Exists(partPath)) File.Delete(partPath); } catch { }
             return (false, "更新出错：" + ex.Message, null);
         }
         finally
@@ -424,50 +528,101 @@ internal static class Updater
     {
         static string Q(string s) => (s ?? "").Replace("'", "''");
         var workDir = Path.GetDirectoryName(targetExe) ?? AppContext.BaseDirectory;
+        var cacheDir = Path.Combine(AppContext.BaseDirectory, "cache");
+        Directory.CreateDirectory(cacheDir);
         var bakExe = targetExe + ".bak";
+        var metaFile = stagedExe + ".meta";
+        var psPath = Path.Combine(cacheDir, "apply-update.ps1");
+        var logPath = Path.Combine(cacheDir, "update.log");
+        var failFile = Path.Combine(cacheDir, "update-failed.txt");
+        if (File.Exists(failFile)) { try { File.Delete(failFile); } catch { } }
         var pid = Environment.ProcessId;
 
-        var psScript = $@"
-$ErrorActionPreference = 'Stop'
+        var psScript = $@"$ErrorActionPreference = 'Stop'
 $pidTarget = {pid}
 $target = '{Q(targetExe)}'
 $staged = '{Q(stagedExe)}'
 $bak = '{Q(bakExe)}'
+$meta = '{Q(metaFile)}'
 $workDir = '{Q(workDir)}'
-for ($i = 0; $i -lt 50; $i++) {{
+$logPath = '{Q(logPath)}'
+$failFile = '{Q(failFile)}'
+
+function Write-UpdateLog([string]$msg) {{
+  try {{
+    $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + ' ' + $msg
+    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+  }} catch {{}}
+}}
+
+Write-UpdateLog ""Replacer started: pid=$pidTarget target=$target staged=$staged""
+for ($i = 0; $i -lt 100; $i++) {{
   if (-not (Get-Process -Id $pidTarget -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 300
 }}
-Start-Sleep -Milliseconds 350
-$moved = $false
-for ($j = 0; $j -lt 12; $j++) {{
+Start-Sleep -Milliseconds 500
+
+if (-not (Test-Path -LiteralPath $staged)) {{
+  $err = 'Staged update file missing: ' + $staged
+  Write-UpdateLog $err
+  [System.IO.File]::WriteAllText($failFile, '更新包文件缺失，请重新点击检查更新或前往 Releases 下载替换。', [System.Text.UTF8Encoding]::new($false))
+  if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target -WorkingDirectory $workDir }}
+  exit 1
+}}
+
+$replaced = $false
+$lastErr = ''
+for ($j = 0; $j -lt 40; $j++) {{
   try {{
+    try {{
+      [System.IO.File]::Replace($staged, $target, $bak, $true)
+      $replaced = $true
+      break
+    }} catch {{
+      $lastErr = $_.Exception.Message
+      if ($j -eq 0 -or ($j % 10 -eq 9)) {{ Write-UpdateLog ""File.Replace retry $j failed: $lastErr"" }}
+    }}
+
     if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}
     Move-Item -LiteralPath $target -Destination $bak -Force
     try {{
       Move-Item -LiteralPath $staged -Destination $target -Force
-      $moved = $true
+      $replaced = $true
       break
     }} catch {{
+      $lastErr = $_.Exception.Message
       if (Test-Path -LiteralPath $bak) {{ Move-Item -LiteralPath $bak -Destination $target -Force -ErrorAction SilentlyContinue }}
       throw
     }}
   }} catch {{
-    Start-Sleep -Milliseconds 400
+    $lastErr = $_.Exception.Message
+    if ($j -eq 0 -or ($j % 10 -eq 9)) {{ Write-UpdateLog ""Move-Item retry $j failed: $lastErr"" }}
+    Start-Sleep -Milliseconds 500
   }}
 }}
-if ($moved) {{
+
+if ($replaced) {{
+  if (Test-Path -LiteralPath $meta) {{ Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue }}
+  if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}
+  try {{ Unblock-File -LiteralPath $target -ErrorAction SilentlyContinue }} catch {{}}
+  Write-UpdateLog 'REPLACED OK, launching updated executable'
   Start-Process -FilePath $target -WorkingDirectory $workDir
+}} else {{
+  Write-UpdateLog ""REPLACED FAILED: $lastErr""
+  try {{
+    [System.IO.File]::WriteAllText($failFile, ""自动替换失败：$lastErr。请先完全退出托盘后手动用 JingXingPanel.exe.new 覆盖原程序（或从 Releases 下载替换）。"", [System.Text.UTF8Encoding]::new($false))
+  }} catch {{}}
+  if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target -WorkingDirectory $workDir }}
 }}
 ";
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
+        File.WriteAllText(psPath, psScript, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         Process.Start(new ProcessStartInfo
         {
             FileName = "powershell.exe",
-            Arguments = $"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{psPath}\"",
             WorkingDirectory = workDir,
-            UseShellExecute = false,
-            CreateNoWindow = true,
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
         });
     }
 }
