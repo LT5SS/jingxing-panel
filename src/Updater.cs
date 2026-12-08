@@ -56,7 +56,7 @@ internal static class Updater
     private static HttpClient CreateClient(TimeSpan timeout)
     {
         var c = new HttpClient { Timeout = timeout };
-        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", "1.4.0"));
+        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", "1.5.0"));
         c.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return c;
     }
@@ -76,7 +76,7 @@ internal static class Updater
             if (v != null) return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
         }
         catch { }
-        return "1.4.0";
+        return "1.5.0";
     }
 
     public static bool IsNewer(string remoteTag, string currentVer)
