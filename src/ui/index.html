@@ -28,6 +28,10 @@
         <span class="rail-pill"><span class="ms">dashboard</span></span>
         <span class="rail-label">仪表盘</span>
       </button>
+      <button class="rail-btn" data-page="schedule" data-tip="日程">
+        <span class="rail-pill"><span class="ms">calendar_month</span></span>
+        <span class="rail-label">日程</span>
+      </button>
       <button class="rail-btn" data-page="log" data-tip="日志">
         <span class="rail-pill"><span class="ms">article</span></span>
         <span class="rail-label">日志</span>
@@ -232,7 +236,10 @@
           <article class="card node clickable col-3" id="node-bridge" data-act="openBridge" title="打开桥接控制台">
             <div class="node-top">
               <span class="node-ico"><span class="ms">hub</span></span>
-              <span class="md-switch" id="bridge-switch" role="switch" aria-label="桥接核心开关" title="点击启停桥接核心"><i></i></span>
+              <div class="node-controls">
+                <button type="button" class="node-restart-btn" id="bridge-restart" title="重启桥接核心" aria-label="重启桥接核心"><span class="ms">restart_alt</span></button>
+                <span class="md-switch" id="bridge-switch" role="switch" aria-label="桥接核心开关" title="点击启停桥接核心"><i></i></span>
+              </div>
             </div>
             <div class="node-title">桥接核心</div>
             <div class="node-sub" id="port-bridge-sub"><i id="m-dot-bridge" class="dot dot-gray"></i> <span id="m-bridge">—</span> · <span id="port-bridge-num">3100</span> 控制台 <span class="ms inline-ms">open_in_new</span></div>
@@ -241,7 +248,10 @@
           <article class="card node clickable col-3" id="node-dsh" data-act="openDsh" title="打开 DSH 桌面端">
             <div class="node-top">
               <span class="node-ico"><span class="ms">terminal</span></span>
-              <span class="md-switch" id="dsh-switch" role="switch" aria-label="DSH 开关" title="点击启停 DSH 桌面端"><i></i></span>
+              <div class="node-controls">
+                <button type="button" class="node-restart-btn" id="dsh-restart" title="重启 DSH 代理" aria-label="重启 DSH 代理"><span class="ms">restart_alt</span></button>
+                <span class="md-switch" id="dsh-switch" role="switch" aria-label="DSH 开关" title="点击启停 DSH 桌面端"><i></i></span>
+              </div>
             </div>
             <div class="node-title">DSH 代理</div>
             <div class="node-sub node-sub-dsh" id="port-dsh-sub">
@@ -257,7 +267,10 @@
           <article class="card node clickable col-3" id="node-sl" data-act="openSnowluma" title="打开 SnowLuma QQ 网关控制台">
             <div class="node-top">
               <span class="node-ico"><span class="ms">chat</span></span>
-              <span class="md-switch" id="sl-switch" role="switch" aria-label="SnowLuma 开关" title="点击启停 SnowLuma"><i></i></span>
+              <div class="node-controls">
+                <button type="button" class="node-restart-btn" id="sl-restart" title="重启 SnowLuma" aria-label="重启 SnowLuma"><span class="ms">restart_alt</span></button>
+                <span class="md-switch" id="sl-switch" role="switch" aria-label="SnowLuma 开关" title="点击启停 SnowLuma"><i></i></span>
+              </div>
             </div>
             <div class="node-title">SnowLuma</div>
             <div class="node-sub" id="port-sl-sub"><i id="m-dot-sl" class="dot dot-gray"></i> <span id="m-sl">—</span> · <span id="port-sl-num">3000</span> QQ 网关 <span class="ms inline-ms">open_in_new</span></div>
@@ -266,7 +279,10 @@
           <article class="card node clickable col-3" id="comfy-card" title="点击切换 ComfyUI 启停">
             <div class="node-top">
               <span class="node-ico"><span class="ms">auto_awesome</span></span>
-              <span class="md-switch" id="comfy-switch" aria-label="ComfyUI 开关"><i></i></span>
+              <div class="node-controls">
+                <button type="button" class="node-restart-btn" id="comfy-restart" title="重启 ComfyUI" aria-label="重启 ComfyUI"><span class="ms">restart_alt</span></button>
+                <span class="md-switch" id="comfy-switch" role="switch" aria-label="ComfyUI 开关" title="点击启停 ComfyUI"><i></i></span>
+              </div>
             </div>
             <div class="node-title" id="comfy-node-title">画图 / 语音</div>
             <div class="node-sub" id="comfy-node-sub"><i id="m-dot-comfy" class="dot dot-gray"></i> <span id="m-comfy">—</span> · <span id="comfy-sub">队列 0</span></div>
@@ -283,25 +299,18 @@
                 <span class="ms">restart_alt</span>
                 <span class="act-txt"><b>重启全部服务</b><small>DSH · QQ · 网关 · 桥接</small></span>
               </button>
-              <button class="act-btn tonal" data-act="restartBridge">
-                <span class="ms">sync</span>
-                <span class="act-txt"><b>仅重启桥接</b><small>热重启桥接进程</small></span>
-              </button>
-              <button class="act-btn danger-tonal" data-act="stopAll">
-                <span class="ms">power_settings_new</span>
-                <span class="act-txt"><b>停止全部服务</b><small>停用所有后台服务进程</small></span>
+              <button class="act-btn" id="btn-backup" data-act="backup" data-idle-label="立即备份" data-loading-label="备份中…">
+                <span class="ms">save</span>
+                <span class="act-txt"><b>立即备份</b><small>归档记忆与本地状态</small></span>
               </button>
             </div>
             <div class="actions-tier util-tier">
-              <button class="pill-btn" id="btn-backup" data-act="backup" data-idle-label="立即备份" data-loading-label="备份中…"><span class="ms">save</span><span class="btn-lbl">立即备份</span></button>
-              <button class="pill-btn" id="btn-comfy-start" data-act="comfyStart" data-idle-label="启动 ComfyUI" data-loading-label="启动中…"><span class="ms">play_arrow</span><span class="btn-lbl">启动 ComfyUI</span></button>
-              <button class="pill-btn" id="btn-comfy-stop" data-act="comfyStop" data-idle-label="停止 ComfyUI" data-loading-label="停止中…"><span class="ms">stop</span><span class="btn-lbl">停止 ComfyUI</span></button>
               <button class="pill-btn" data-act="openFolder"><span class="ms">folder_open</span>桥接目录</button>
               <button class="pill-btn" id="btn-goto-log"><span class="ms">article</span>查看日志</button>
             </div>
             <div class="actions-foot">
               <span class="ms">tips_and_updates</span>
-              <span>点击节点卡片打开控制台/应用，右上角开关可单独启停；关闭窗口隐藏至系统托盘</span>
+              <span>点击卡片打开控制台/应用，右上角可单独重启或启停；关闭窗口隐藏至系统托盘</span>
             </div>
           </article>
 
@@ -345,6 +354,95 @@
               <span class="hb-tts" id="tts-line">TTS 离线</span>
             </div>
           </article>
+        </div>
+      </section>
+
+      <!-- ==================== 日程（日历时间轴） ==================== -->
+      <section id="page-schedule" class="page">
+        <div class="sched-shell">
+          <div class="card sched-toolbar">
+            <div class="sched-nav">
+              <button class="pill-btn small tonal" id="sched-today" title="回到今天">今天</button>
+              <div class="sched-step-grp">
+                <button class="icon-btn" id="sched-prev" title="上一周期" aria-label="上一周期"><span class="ms">chevron_left</span></button>
+                <button class="icon-btn" id="sched-next" title="下一周期" aria-label="下一周期"><span class="ms">chevron_right</span></button>
+              </div>
+              <h2 class="sched-period" id="sched-title">—</h2>
+              <div class="sched-outfit-wrap hidden" id="sched-outfit-wrap">
+                <button type="button" class="sched-outfit-chip" id="sched-outfit-chip" aria-describedby="sched-outfit-pop">
+                  <span class="ms">checkroom</span>
+                  <span id="sched-outfit-label">今日穿搭</span>
+                </button>
+                <div class="sched-outfit-pop" id="sched-outfit-pop" role="tooltip">
+                  <div class="sched-outfit-pop-hd">
+                    <span class="ms">checkroom</span>
+                    <strong id="sched-outfit-pop-title">今日穿搭</strong>
+                    <span class="sched-outfit-pop-time" id="sched-outfit-pop-time"></span>
+                  </div>
+                  <div class="sched-outfit-pop-body" id="sched-outfit-text"></div>
+                </div>
+              </div>
+            </div>
+            <div class="sched-tools">
+              <div class="sched-filters" id="sched-filters" aria-label="日程分类筛选">
+                <button class="sched-fchip active" data-cat="all"><i class="sdot c-all"></i>全部</button>
+                <button class="sched-fchip" data-cat="todo"><i class="sdot c-todo"></i>待办</button>
+                <button class="sched-fchip" data-cat="activity"><i class="sdot c-act"></i>独处</button>
+                <button class="sched-fchip" data-cat="task"><i class="sdot c-task"></i>任务</button>
+                <button class="sched-fchip" data-cat="sleep"><i class="sdot c-sleep"></i>睡眠</button>
+              </div>
+              <div class="seg-group compact-seg" id="sched-view-seg">
+                <span class="seg-thumb" aria-hidden="true"></span>
+                <button class="seg active" data-view="week">周</button>
+                <button class="seg" data-view="day">日</button>
+                <button class="seg" data-view="agenda">列表</button>
+              </div>
+              <button class="icon-btn" id="sched-zoom" title="切换时间轴密度（标准）" aria-label="切换时间轴密度"><span class="ms">unfold_more</span></button>
+              <button class="icon-btn" id="sched-refresh" title="刷新日程数据" aria-label="刷新日程"><span class="ms">refresh</span></button>
+            </div>
+          </div>
+
+          <div class="sched-workspace">
+            <article class="card sched-main-card">
+              <div class="sched-cal-wrap" id="sched-cal-wrap">
+                <div class="sched-col-head" id="sched-col-head"></div>
+                <div class="sched-grid-scroll" id="sched-grid-scroll">
+                  <div class="sched-grid" id="sched-grid"></div>
+                </div>
+              </div>
+              <div class="sched-agenda hidden" id="sched-agenda"></div>
+            </article>
+
+            <aside class="sched-aside">
+              <article class="card sched-mini-card">
+                <div class="sched-mini-head">
+                  <span class="sched-mini-title" id="sched-mini-title">—</span>
+                  <div class="sched-step-grp">
+                    <button class="icon-btn small" id="sched-mini-prev" title="上个月" aria-label="上个月"><span class="ms">chevron_left</span></button>
+                    <button class="icon-btn small" id="sched-mini-next" title="下个月" aria-label="下个月"><span class="ms">chevron_right</span></button>
+                  </div>
+                </div>
+                <div class="sched-mini-wd"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+                <div class="sched-mini-grid" id="sched-mini-grid"></div>
+              </article>
+
+              <article class="card sched-detail-card" id="sched-detail">
+                <div class="card-head">
+                  <h2 id="sched-detail-head">当日概览</h2>
+                  <span class="card-meta" id="sched-detail-meta">—</span>
+                </div>
+                <div class="sched-detail-body" id="sched-detail-body"></div>
+              </article>
+
+              <article class="card sched-upcoming-card">
+                <div class="card-head">
+                  <h2>待办与闹钟</h2>
+                  <span class="card-meta" id="sched-up-meta">0 项待办</span>
+                </div>
+                <div class="sched-up-list" id="sched-up-list"></div>
+              </article>
+            </aside>
+          </div>
         </div>
       </section>
 

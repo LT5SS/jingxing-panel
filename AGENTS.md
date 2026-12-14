@@ -9,8 +9,8 @@
 - **定位**：面向本地 QQ AI 伙伴生态（`qq-bridge` + `DSH` + `SnowLuma`，可选 `ComfyUI` / `TTS`）的轻量 Windows 桌面控制面板。
 - **技术栈**：
   - **桌面宿主**：`.NET 8` (`net8.0-windows`) `WinForms` + `Microsoft.Web.WebView2` 单文件应用（无外部服务端进程，所有探活仅读本地状态文件与 `127.0.0.1` TCP/HTTP）。
-  - **前端 UI**：**零构建工具链**（无 npm/vite/webpack），纯原生 `HTML + CSS + JS` 作为 `EmbeddedResource` 内嵌在 exe 中（运行时解包至 `cache/ui/`）。
-  - **配置文件**：exe 同级 `config.json`（首次启动若不存在，由 `AutoDetector` 扫描运行进程、环境变量与常用目录后自动生成）。
+  - **前端 UI**：**零构建工具链**（无 npm/vite/webpack），纯原生 `HTML + CSS + JS` 作为 `EmbeddedResource` 内嵌在 exe 中（运行时比对哈希后解包至同级 `ui/`，并在 `<cache>/ui-manifest.json` 记下基线；若检测到手改会自动先备份到 `backups/ui-*/`）。
+  - **配置文件**：exe 同级 `config.json`（首次启动若不存在，由 `AutoDetector` 扫描运行进程、环境变量与常用目录后自动生成；保存时合并保留原 JSON 中的未知扩展键，坏文件会备份至 `backups/` 而不覆盖）。
 
 ```text
 +-------------------------------------------------------------------+
@@ -19,13 +19,13 @@
 |  ├── OnWebMessage -> HandleWebMessage()                           |
 |  │     ├── 同步操作 -> 直接返回非 null 字符串给前端 result          |
 |  │     └── 耗时操作 -> RunWithProgress() 后台跑，自身返回 null     |
-|  └── 内嵌 EmbeddedResource ui/* -> 映射到虚拟域名 https://app.local |
+|  └── 内嵌 EmbeddedResource ui/* -> 释放至同级 ui/ 并以本地文件加载      |
 +-------------------------------------------------------------------+
           ^  PostWebMessageAsJson                   | window.chrome.webview.postMessage
           |  status / config / progress / result    v { action, ... }
 +-------------------------------------------------------------------+
 | src/ui/ (index.html + md3.css + app.js)                           |
-|  ├── 5 页 Bento: dash / log / theme / settings / about            |
+|  ├── 6 页 Bento: dash / schedule / log / theme / settings / about  |
 |  ├── 独立堆叠通知列 (#toast-stack + pendingOps 每秒计秒)           |
 |  ├── 自适应模块显隐 (effFeatures: comfyui / tts / sleep / backup) |
 |  ├── MD3 动态取色 (支持 View Transition 圆形扩散涟漪)              |
@@ -61,10 +61,11 @@
 |---|---|---|
 | `refresh` | 同步 | 推送 `windowState`、`config`、`status` |
 | `restartAll` / `stopAll` / `restartBridge` | 异步 (`RunWithProgress`) | 启停全部服务（`stopAll` 接收 `{ closeDsh }` 可选一并关闭 DSH 桌面端）或仅热重启桥接 |
-| `bridgeStart` / `bridgeStop` / `dshStart` / `dshStop` / `slStart` / `slStop` | 异步 (`RunWithProgress`) | 服务节点卡片右上角开关单独启停桥接核心、DSH 桌面端与 SnowLuma |
-| `comfyStart` / `comfyStop` | 异步 (`RunWithProgress`) | 通过桥接 `/api/socialV2/comfy` 启停 ComfyUI，并轮询端口等待就绪 |
+| `bridgeStart` / `bridgeStop` / `dshStart` / `dshStop` / `dshRestart` / `slStart` / `slStop` / `slRestart` | 异步 (`RunWithProgress`) | 4 张服务节点卡片右上角开关单独启停与独立重启（含桥接 `restartBridge`） |
+| `comfyStart` / `comfyStop` / `comfyRestart` | 异步 (`RunWithProgress`) | 通过桥接 `/api/socialV2/comfy` 启停或重启 ComfyUI，并轮询端口等待就绪 |
 | `backup` | 异步 (`RunWithProgress`) | 执行 `cfg.BackupScript`（支持 `.js`/`.mjs`/`.ps1`/可执行文件）并等待完成 |
 | `wake` | 同步 HTTP | 调用桥接 `/api/socialV2/wake`，并用 `FormatBridgeJson` 转为中文短句 |
+| `getSchedule` | 异步 (`Task.Run`) | 读取 `todos.json`、`activity-log.jsonl`、`sleep-log.jsonl`、`night-rhythm.json`、`rest.json` 与 `social-v2.json` 生成日程视图数据 |
 | `log` | 同步读文件 | 读取 `auto-out.log` 或 `bridge.log` 末尾 200 行 |
 | `getConfig` / `redetectConfig` / `saveConfig` | 同步 | 环境页读取、重新嗅探、保存 `config.json` 并立即热生效 |
 | `browseFolder` / `browseFile` | 同步弹窗 | 打开系统文件/目录选择器并回发 `pickedPath` |
@@ -77,6 +78,7 @@
 | `type` | 关键载荷 | 前端处理位置（[src/ui/app.js](src/ui/app.js)） |
 |---|---|---|
 | `status` | `{ data: <Probe.BuildStatus() JSON> }` | 调用 `render(m.data)` 刷新全部卡片与模块显隐 |
+| `schedule` | `{ data: <Probe.BuildSchedule() JSON> }` | 更新「日程」页（周/日/列表视图、迷你月历与待办列表） |
 | `config` | `{ data, report, features }` | 更新「环境配置」页表单、探测徽章与 pack 候选 |
 | `pickedPath` | `{ field, path }` | 填回对应的 `#cfg-<field>` 输入框 |
 | `hostAccent` | `{ systemAccent }` | 同步 Windows 系统强调色 |
@@ -143,8 +145,8 @@ v3 引擎使用三层轻量化 `<canvas>`（全在 `src/ui/app.js` 的 `ambientE
    - 否则点击瞬间会发一条空 `result` 回前端，立刻把刚切换好的「启动中…」按钮和计时胶囊提前重置掉。
 4. **不要把桥接原始 JSON 吐给用户**
    - 调用桥接 HTTP 接口（如 `/api/socialV2/wake`、`/api/socialV2/comfy`）后，后端用 `Actions.FormatBridgeJson`、前端用 `formatActionText()` 兜底转成中文短句；仅以底部胶囊 toast 展示，不要往卡片下方塞原始响应体。
-5. **WebView2 UI 资源注意双端同步与缓存路径**
-   - `src/ui/*` 修改后必须同步编译进 exe 的 `EmbeddedResource`；`ExtractUi` 在运行时会释放到 `cache/ui/` 并覆盖写盘。
+5. **WebView2 UI 资源注意双端同步与安全释放**
+   - `src/ui/*` 修改后必须同步编译进 exe 的 `EmbeddedResource`；`ExtractUi` 在运行时释放至同级 `ui/`，并通过 `<cache>/ui-manifest.json` 比对哈希，检测到手改过的界面文件会先备份至 `backups/`。
 6. **严禁提交本机隐私数据**
    - 公开仓库内绝不能出现真实路径、QQ 号、群号、密钥/Token 或运行态 `config.json` / `cache/` / `dist/`；`config.example.json` 必须保持全脱敏示例值。
 7. **严禁将 `IsNonClientRegionSupportEnabled = true` 与连续 CSS 动画混用**
@@ -159,19 +161,37 @@ v3 引擎使用三层轻量化 `<canvas>`（全在 `src/ui/app.js` 的 `ambientE
 
 ---
 
-## 6. 编译、测试与发布检查清单
+## 6. 源码定制用户跟进上游合并 SOP
+
+1. 在改动源码前先检查现有 `config.json` 与外观设置是否就能满足需求。必须改代码时，独立功能尽量放在自定义新文件中，核心文件（`Program.cs`、`app.js`）只留最少调用点。
+2. 普通 `dotnet publish` 会默认带 `Custom` 构建标记（禁用「立即更新并重启」，仅提示上游有新版）。如需合并上游官方更新，请在干净的定制分支上创建集成分支：
+   ```powershell
+   git status --short
+   git switch -c integrate/v1.6.0 custom
+   git fetch --no-tags upstream refs/tags/v1.6.0
+   git merge --no-ff --no-commit FETCH_HEAD
+   ```
+3. 逐项处理冲突后重新 `dotnet publish` 到新目录测试，确认官网新功能与定制行为均通过后再提交合并。
+
+---
+
+## 7. 编译、测试与发布检查清单
 
 ```powershell
 # 1. 前端 JS 语法检查
 node --check src\ui\app.js
 
-# 2. 发布单文件自解压桌面端（必须带这三个参数，缺 IncludeNativeLibrariesForSelfExtract 启动会报找不到 WebView2Loader.dll）
+# 2. 本地定制编译（默认 Custom 标记，禁止面板在线覆盖）
 dotnet publish src\JingXingPanel.csproj -c Release -r win-x64 -p:SelfContained=false `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
+
+# 官方维护者发版时追加官方构建身份标记：
+#   -p:JingXingBuildFlavor=Official
 
 # 3. 命令行自测嗅探逻辑与更新检查（不弹窗、只读安全）
 .\dist\JingXingPanel.exe --sniff-test
 .\dist\JingXingPanel.exe --check-update-test
+.\dist\JingXingPanel.exe --schedule-test
 
 # 4. 纯前端演示模式（不读写配置、不触碰真实服务）
 .\dist\JingXingPanel.exe --demo

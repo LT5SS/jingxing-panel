@@ -1957,7 +1957,7 @@ function fmtHms(ms) {
   return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
 }
 function tickUptime() {
-  if (!heroRunning || !bridgeStartMs) {
+  if (!bridgeUp || !bridgeStartMs) {
     setText('hero-uptime-hms', '00:00:00');
     return;
   }
@@ -1994,8 +1994,7 @@ function applyFeatureVisibility(features, ttsUp = false) {
   $('sleep-card')?.classList.toggle('hidden', !showSleep);
   $('comfy-card')?.classList.toggle('hidden', !showFourthNode);
   $('btn-backup')?.classList.toggle('hidden', !showBackup);
-  $('btn-comfy-start')?.classList.toggle('hidden', !showComfy);
-  $('btn-comfy-stop')?.classList.toggle('hidden', !showComfy);
+  $('comfy-restart')?.classList.toggle('hidden', !showComfy);
   $('tile-draws')?.classList.toggle('hidden', !showComfy);
   $('tile-debt')?.classList.toggle('hidden', !showSleep);
   $('tts-line')?.classList.toggle('hidden', !showTts);
@@ -2046,6 +2045,8 @@ function applyFeatureVisibility(features, ttsUp = false) {
 
 /* ==================== Status Renderer ==================== */
 let heroRunning = false;
+let heroDegraded = false;
+let heroMissingText = '';
 let heroBusy = false;
 let bridgeUp = false;
 let dshUp = false;
@@ -2119,7 +2120,11 @@ function syncHeroBtn(immediate = false) {
     return;
   }
   btn.className = 'hero-toggle ' + (heroRunning ? 'stop' : 'play');
-  btn.title = heroRunning ? '服务正在运行 · 点击全部停止' : '服务已停止 · 点击全部启动';
+  btn.title = heroRunning
+    ? '核心服务均运行中 · 点击全部停止'
+    : heroDegraded
+      ? `服务异常（缺 ${heroMissingText}）· 点击重启全部恢复`
+      : '服务已停止 · 点击全部启动';
   morphFabRatio(heroRunning ? 1 : 0, immediate);
 }
 
@@ -2168,8 +2173,22 @@ function render(s) {
 
   $('setup-banner')?.classList.toggle('hidden', DEMO || !HAS_HOST || !s.meta || s.meta.configured !== false);
 
-  const upBridge = demoToggleOverride !== null ? demoToggleOverride : !!s.bridge?.up;
-  heroRunning = upBridge;
+  const upBridge = demoToggleOverride === false ? false : !!s.bridge?.up;
+  const upDsh = demoToggleOverride === false ? false : !!s.dsh?.up;
+  const upSl = demoToggleOverride === false ? false : !!s.snowluma?.up;
+  const allCoreUp = upBridge && upDsh && upSl;
+  const anyCoreUp = upBridge || upDsh || upSl;
+  const missingCore = [];
+  if (!upBridge) missingCore.push('桥接');
+  if (!upDsh) missingCore.push('DSH');
+  if (!upSl) missingCore.push('SnowLuma');
+
+  heroRunning = allCoreUp;
+  heroDegraded = anyCoreUp && !allCoreUp;
+  heroMissingText = missingCore.join('、');
+  bridgeUp = upBridge;
+  dshUp = upDsh;
+  slUp = upSl;
   syncHeroBtn();
 
   if (upBridge) {
@@ -2182,30 +2201,40 @@ function render(s) {
 
   const asleep = effFeatures.sleep && s.sleep?.asleep === true;
   const napping = effFeatures.sleep && s.sleep?.napping === true;
-  const sleeping = upBridge && (asleep || napping);
+  const sleeping = allCoreUp && (asleep || napping);
   const recentTalk = s.activityAgoMin != null && s.activityAgoMin < 15;
 
   if ($('hero-card')) $('hero-card').classList.toggle('is-asleep', sleeping);
   if ($('sleep-card')) {
     $('sleep-card').classList.toggle('is-asleep', sleeping);
-    $('sleep-card').classList.toggle('is-live', upBridge);
+    $('sleep-card').classList.toggle('is-live', allCoreUp);
   }
 
-  const pillStateText = !upBridge ? '已停止' : napping ? '运行中 · 小睡' : asleep ? '运行中 · 在睡' : '运行中';
-  const topStateText = !upBridge ? '服务离线' : napping ? '小睡中' : asleep ? '在睡' : recentTalk ? '在线 · 刚说过话' : '在线';
-  const dotType = !upBridge ? 'red' : asleep || napping ? 'gray' : 'green';
+  const pillStateText = allCoreUp
+    ? (napping ? '运行中 · 小睡' : asleep ? '运行中 · 在睡' : '运行中')
+    : heroDegraded
+      ? ('未就绪 · 缺 ' + missingCore.join('/'))
+      : '已停止';
+  const topStateText = allCoreUp
+    ? (napping ? '小睡中' : asleep ? '在睡' : recentTalk ? '在线 · 刚说过话' : '在线')
+    : heroDegraded
+      ? ('异常 · 缺 ' + missingCore.join('/'))
+      : '服务离线';
+  const railStateText = heroDegraded ? '服务异常' : topStateText;
+  const dotType = allCoreUp ? (asleep || napping ? 'gray' : 'green') : heroDegraded ? 'warn' : 'red';
   setDot($('hero-dot'), dotType);
   setDot($('tb-pill-dot'), dotType);
   setDot($('rail-dot'), dotType);
 
   const heroPill = $('hero-state-pill');
   if (heroPill) {
-    heroPill.classList.toggle('running', upBridge);
-    heroPill.classList.toggle('stopped', !upBridge);
+    heroPill.classList.toggle('running', allCoreUp);
+    heroPill.classList.toggle('degraded', heroDegraded);
+    heroPill.classList.toggle('stopped', !anyCoreUp);
   }
   setText('hero-state', pillStateText);
   setText('tb-pill-text', (DEMO ? '演示 · ' : '') + topStateText + (s.mode && s.mode !== 'unknown' && s.mode !== 'unconfigured' ? ' · ' + s.mode : ''));
-  setText('rail-status-text', topStateText);
+  setText('rail-status-text', railStateText);
   if ($('rail-status')) $('rail-status').dataset.tip = '当前：' + topStateText;
 
   setText('hero-mode', s.mode && s.mode !== 'unknown' && s.mode !== 'unconfigured' ? s.mode : (s.meta?.configured === false ? '未配置' : '未知模式'));
@@ -2288,8 +2317,8 @@ function render(s) {
 
   // Service Nodes
   bridgeUp = upBridge;
-  dshUp = !!s.dsh?.up;
-  slUp = !!s.snowluma?.up;
+  dshUp = upDsh;
+  slUp = upSl;
   syncServiceNodeUI('bridge');
   syncServiceNodeUI('dsh');
   syncServiceNodeUI('sl');
@@ -2326,7 +2355,7 @@ function render(s) {
 }
 
 /* ==================== Navigation & Rail ==================== */
-const PAGE_TITLES = { dash: '仪表盘', log: '日志', theme: '外观', settings: '环境配置', about: '关于' };
+const PAGE_TITLES = { dash: '仪表盘', schedule: '日程', log: '日志', theme: '外观', settings: '环境配置', about: '关于' };
 let activePage = 'dash';
 let logPollTimer = null;
 
@@ -2389,6 +2418,20 @@ function switchPage(page) {
   }
   if (page === 'dash') {
     requestAnimationFrame(() => ambientEngine.resize());
+  }
+  if (page === 'schedule') {
+    syncSegThumb('sched-view-seg', true);
+    if (HAS_HOST && !DEMO) {
+      if (!scheduleData) renderSchedule();
+      post({ action: 'getSchedule' });
+    } else {
+      if (!scheduleData) scheduleData = buildDemoSchedule();
+      renderSchedule();
+    }
+    if (!schedDidScroll) {
+      schedDidScroll = true;
+      requestAnimationFrame(() => scrollSchedToNow());
+    }
   }
   if (page === 'settings') {
     ['mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => syncSegThumb(id, true));
@@ -2754,15 +2797,18 @@ document.querySelectorAll('[data-browse-file]').forEach((btn) => {
 const OP_META = {
   restartAll: { idle: '重启全部服务', loading: '重启中…', toastTitle: '正在重启全部服务', hero: true },
   stopAll: { idle: '停止全部服务', loading: '停止中…', toastTitle: '正在停止全部服务', hero: true },
-  restartBridge: { idle: '仅重启桥接', loading: '重启中…', toastTitle: '正在重启桥接', hero: false },
+  restartBridge: { idle: '重启桥接', loading: '重启中…', toastTitle: '正在重启桥接核心', hero: false },
   bridgeStart: { idle: '启动桥接', loading: '启动中…', toastTitle: '正在启动桥接核心', hero: false },
   bridgeStop: { idle: '停止桥接', loading: '停止中…', toastTitle: '正在停止桥接核心', hero: false },
   dshStart: { idle: '启动 DSH', loading: '启动中…', toastTitle: '正在启动 DSH 桌面端', hero: false },
   dshStop: { idle: '停止 DSH', loading: '停止中…', toastTitle: '正在关闭 DSH 桌面端', hero: false },
+  dshRestart: { idle: '重启 DSH', loading: '重启中…', toastTitle: '正在重启 DSH 桌面端', hero: false },
   slStart: { idle: '启动 SnowLuma', loading: '启动中…', toastTitle: '正在启动 SnowLuma', hero: false },
   slStop: { idle: '停止 SnowLuma', loading: '停止中…', toastTitle: '正在停止 SnowLuma', hero: false },
+  slRestart: { idle: '重启 SnowLuma', loading: '重启中…', toastTitle: '正在重启 SnowLuma', hero: false },
   comfyStart: { idle: '启动 ComfyUI', loading: '启动中…', toastTitle: '正在启动 ComfyUI', hero: false },
   comfyStop: { idle: '停止 ComfyUI', loading: '停止中…', toastTitle: '正在停止 ComfyUI', hero: false },
+  comfyRestart: { idle: '重启 ComfyUI', loading: '重启中…', toastTitle: '正在重启 ComfyUI', hero: false },
   backup: { idle: '立即备份', loading: '备份中…', toastTitle: '正在备份数据', hero: false },
 };
 const pendingOps = new Map();
@@ -2772,32 +2818,40 @@ let lastComfyQueue = 0;
 function syncServiceNodeUI(kind, qCount = lastComfyQueue) {
   if (kind === 'comfy') lastComfyQueue = qCount;
   const spec = {
-    bridge: { cardId: 'node-bridge', swId: 'bridge-switch', dotId: 'm-dot-bridge', txtId: 'm-bridge', startOp: 'bridgeStart', stopOp: 'bridgeStop', up: bridgeUp, onText: '在线', offText: '离线', offDot: 'red' },
-    dsh:    { cardId: 'node-dsh',    swId: 'dsh-switch',    dotId: 'm-dot-dsh',    txtId: 'm-dsh',    startOp: 'dshStart',    stopOp: 'dshStop',    up: dshUp,    onText: '在线', offText: '离线', offDot: 'red' },
-    sl:     { cardId: 'node-sl',     swId: 'sl-switch',     dotId: 'm-dot-sl',     txtId: 'm-sl',     startOp: 'slStart',     stopOp: 'slStop',     up: slUp,     onText: '在线', offText: '离线', offDot: 'red' },
-    comfy:  { cardId: 'comfy-card',  swId: 'comfy-switch',  dotId: 'm-dot-comfy',  txtId: 'm-comfy',  startOp: 'comfyStart',  stopOp: 'comfyStop',  up: comfyUp,  onText: '运行中', offText: '已休眠', offDot: 'gray' },
+    bridge: { cardId: 'node-bridge', swId: 'bridge-switch', restartBtnId: 'bridge-restart', dotId: 'm-dot-bridge', txtId: 'm-bridge', startOp: 'bridgeStart', stopOp: 'bridgeStop', restartOp: 'restartBridge', up: bridgeUp, onText: '在线', offText: '离线', offDot: 'red' },
+    dsh:    { cardId: 'node-dsh',    swId: 'dsh-switch',    restartBtnId: 'dsh-restart',    dotId: 'm-dot-dsh',    txtId: 'm-dsh',    startOp: 'dshStart',    stopOp: 'dshStop',    restartOp: 'dshRestart',    up: dshUp,    onText: '在线', offText: '离线', offDot: 'red' },
+    sl:     { cardId: 'node-sl',     swId: 'sl-switch',     restartBtnId: 'sl-restart',     dotId: 'm-dot-sl',     txtId: 'm-sl',     startOp: 'slStart',     stopOp: 'slStop',     restartOp: 'slRestart',     up: slUp,     onText: '在线', offText: '离线', offDot: 'red' },
+    comfy:  { cardId: 'comfy-card',  swId: 'comfy-switch',  restartBtnId: 'comfy-restart',  dotId: 'm-dot-comfy',  txtId: 'm-comfy',  startOp: 'comfyStart',  stopOp: 'comfyStop',  restartOp: 'comfyRestart',  up: comfyUp,  onText: '运行中', offText: '已休眠', offDot: 'gray' },
   }[kind];
   if (!spec) return;
   const starting = pendingOps.has(spec.startOp);
   const stopping = pendingOps.has(spec.stopOp);
-  const busy = starting || stopping;
+  const restarting = pendingOps.has(spec.restartOp);
+  const busy = starting || stopping || restarting;
   const card = $(spec.cardId);
   const sw = $(spec.swId);
+  const rBtn = $(spec.restartBtnId);
   const dot = $(spec.dotId);
 
-  setText(spec.txtId, starting ? '启动中…' : stopping ? '停止中…' : (spec.up ? spec.onText : spec.offText));
+  setText(spec.txtId, restarting ? '重启中…' : starting ? '启动中…' : stopping ? '停止中…' : (spec.up ? spec.onText : spec.offText));
   if (dot) {
     if (busy) dot.className = 'dot dot-warn pulse';
     else setDot(dot, spec.up ? 'green' : spec.offDot);
   }
   if (card) {
     card.classList.toggle('node-online', spec.up);
+    card.classList.toggle('is-pending', busy);
     if (kind === 'comfy') card.classList.toggle('node-busy', spec.up && qCount > 0);
   }
   if (kind === 'comfy') setText('comfy-sub', `队列 ${qCount}`);
   if (sw) {
     sw.classList.toggle('on', spec.up);
     sw.classList.toggle('is-busy', busy);
+    sw.setAttribute('aria-checked', String(!!spec.up));
+  }
+  if (rBtn) {
+    rBtn.classList.toggle('is-spinning', restarting);
+    rBtn.disabled = busy;
   }
 }
 
@@ -2867,10 +2921,10 @@ function setActionPending(act, on) {
     }
   });
 
-  if (act === 'bridgeStart' || act === 'bridgeStop') syncServiceNodeUI('bridge');
-  else if (act === 'dshStart' || act === 'dshStop') syncServiceNodeUI('dsh');
-  else if (act === 'slStart' || act === 'slStop') syncServiceNodeUI('sl');
-  else if (act === 'comfyStart' || act === 'comfyStop') syncServiceNodeUI('comfy');
+  if (act === 'bridgeStart' || act === 'bridgeStop' || act === 'restartBridge') syncServiceNodeUI('bridge');
+  else if (act === 'dshStart' || act === 'dshStop' || act === 'dshRestart') syncServiceNodeUI('dsh');
+  else if (act === 'slStart' || act === 'slStop' || act === 'slRestart') syncServiceNodeUI('sl');
+  else if (act === 'comfyStart' || act === 'comfyStop' || act === 'comfyRestart') syncServiceNodeUI('comfy');
 }
 
 function startOpPending(act) {
@@ -2880,14 +2934,14 @@ function startOpPending(act) {
     renderPendingPills();
     return true;
   }
-  const pairs = [
-    ['comfyStart', 'comfyStop'],
-    ['bridgeStart', 'bridgeStop'],
-    ['dshStart', 'dshStop'],
-    ['slStart', 'slStop'],
+  const groups = [
+    ['comfyStart', 'comfyStop', 'comfyRestart'],
+    ['bridgeStart', 'bridgeStop', 'restartBridge'],
+    ['dshStart', 'dshStop', 'dshRestart'],
+    ['slStart', 'slStop', 'slRestart'],
   ];
-  for (const [a, b] of pairs) {
-    if ((act === a && pendingOps.has(b)) || (act === b && pendingOps.has(a))) return true;
+  for (const grp of groups) {
+    if (grp.includes(act) && grp.some((op) => pendingOps.has(op))) return true;
   }
   setActionPending(act, true);
   if (!opTickTimer) opTickTimer = setInterval(renderPendingPills, 1000);
@@ -2915,25 +2969,27 @@ function finishOpPending(act, text) {
   }
 }
 
-let demoProgTimers = [];
+const demoProgTimers = new Map();
 function runDemoProgress(targetRunning, title, action = 'restartAll', extra = {}) {
-  demoProgTimers.forEach(clearTimeout);
-  demoProgTimers = [];
-  startOpPending(action);
-  demoProgTimers.push(setTimeout(() => {
-    if (action === 'comfyStart' || action === 'comfyStop') {
+  if (startOpPending(action)) return;
+  if (demoProgTimers.has(action)) clearTimeout(demoProgTimers.get(action));
+  const tid = setTimeout(() => {
+    demoProgTimers.delete(action);
+    if (action === 'comfyStart' || action === 'comfyStop' || action === 'comfyRestart') {
       DEMO_STATUS.comfy.up = targetRunning;
       DEMO_STATUS.comfy.vramUsedGB = targetRunning ? 2.6 : null;
-    } else if (action === 'bridgeStart' || action === 'bridgeStop') {
-      demoToggleOverride = targetRunning;
+    } else if (action === 'bridgeStart' || action === 'bridgeStop' || action === 'restartBridge') {
+      demoToggleOverride = null;
       DEMO_STATUS.bridge.up = targetRunning;
       DEMO_STATUS.bridgeStartMs = targetRunning ? Date.now() - (5 * 3600 + 15 * 60 + 18) * 1000 : null;
-    } else if (action === 'dshStart' || action === 'dshStop') {
+    } else if (action === 'dshStart' || action === 'dshStop' || action === 'dshRestart') {
+      demoToggleOverride = null;
       DEMO_STATUS.dsh.up = targetRunning;
-    } else if (action === 'slStart' || action === 'slStop') {
+    } else if (action === 'slStart' || action === 'slStop' || action === 'slRestart') {
+      demoToggleOverride = null;
       DEMO_STATUS.snowluma.up = targetRunning;
     } else if (action === 'restartAll' || action === 'stopAll') {
-      demoToggleOverride = targetRunning;
+      demoToggleOverride = null;
       DEMO_STATUS.bridge.up = targetRunning;
       DEMO_STATUS.snowluma.up = targetRunning;
       if (action === 'restartAll') DEMO_STATUS.dsh.up = true;
@@ -2942,7 +2998,8 @@ function runDemoProgress(targetRunning, title, action = 'restartAll', extra = {}
     }
     finishOpPending(action, `测试版：已完成${title}`);
     render(DEMO_STATUS);
-  }, 2200));
+  }, 2200);
+  demoProgTimers.set(action, tid);
 }
 
 function syncDshOpenMode() {
@@ -3006,7 +3063,7 @@ $('stop-modal-backdrop')?.addEventListener('click', (e) => {
 
 document.querySelectorAll('[data-act]').forEach((b) => {
   b.addEventListener('click', (e) => {
-    if (e.target.closest?.('.md-switch, .m3e-group')) return;
+    if (e.target.closest?.('.md-switch, .m3e-group, .node-restart-btn')) return;
     const act = b.dataset.act;
     if (!act) return;
     if (act === 'stopAll') {
@@ -3073,9 +3130,25 @@ function bindNodeSwitch(swId, getUp, startAct, stopAct, startTitle, stopTitle) {
     post({ action: act });
   });
 }
+function bindNodeRestart(btnId, act, title) {
+  $(btnId)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (DEMO) {
+      runDemoProgress(true, title, act);
+      return;
+    }
+    if (startOpPending(act)) return;
+    post({ action: act });
+  });
+}
 bindNodeSwitch('bridge-switch', () => bridgeUp, 'bridgeStart', 'bridgeStop', '启动桥接核心', '停止桥接核心');
 bindNodeSwitch('dsh-switch', () => dshUp, 'dshStart', 'dshStop', '启动 DSH 桌面端', '关闭 DSH 桌面端');
 bindNodeSwitch('sl-switch', () => slUp, 'slStart', 'slStop', '启动 SnowLuma', '停止 SnowLuma');
+bindNodeSwitch('comfy-switch', () => comfyUp, 'comfyStart', 'comfyStop', '启动 ComfyUI', '停止 ComfyUI');
+bindNodeRestart('bridge-restart', 'restartBridge', '重启桥接核心');
+bindNodeRestart('dsh-restart', 'dshRestart', '重启 DSH 代理');
+bindNodeRestart('sl-restart', 'slRestart', '重启 SnowLuma');
+bindNodeRestart('comfy-restart', 'comfyRestart', '重启 ComfyUI');
 
 $('btn-refresh')?.addEventListener('click', () => {
   const b = $('btn-refresh');
@@ -3084,6 +3157,10 @@ $('btn-refresh')?.addEventListener('click', () => {
     void b.offsetWidth;
     b.classList.add('spinning');
     setTimeout(() => b.classList.remove('spinning'), 560);
+  }
+  if (activePage === 'schedule') {
+    if (HAS_HOST && !DEMO) post({ action: 'getSchedule' });
+    else { scheduleData = buildDemoSchedule(); renderSchedule(); }
   }
 });
 
@@ -3098,7 +3175,8 @@ $('btn-palette')?.addEventListener('click', () => switchPage('theme'));
 $('btn-goto-log')?.addEventListener('click', () => switchPage('log'));
 $('btn-goto-settings')?.addEventListener('click', () => switchPage('settings'));
 
-$('comfy-card')?.addEventListener('click', () => {
+$('comfy-card')?.addEventListener('click', (e) => {
+  if (e.target.closest?.('.md-switch, .node-restart-btn')) return;
   if (!lastFeatures.comfyui) return;
   const act = comfyUp ? 'comfyStop' : 'comfyStart';
   if (DEMO) {
@@ -3116,7 +3194,7 @@ $('hero-toggle')?.addEventListener('click', () => {
     return;
   }
   if (DEMO) {
-    demoToggleOverride = true;
+    demoToggleOverride = null;
     DEMO_STATUS.bridge.up = true;
     DEMO_STATUS.snowluma.up = true;
     DEMO_STATUS.dsh.up = true;
@@ -3184,13 +3262,14 @@ $('opt-ambient')?.addEventListener('click', () => {
   toast(ambientMotion ? '已开启主题环境动效' : '已切换为安静静态模式');
 });
 
-let appVersion = '1.5.1';
+let appVersion = '1.6.0';
+let appIsOfficial = true;
 let updateBusy = false;
 
-function setVersionText(ver) {
-  if (!ver) return;
-  appVersion = String(ver).replace(/^v/i, '');
-  if ($('about-ver-chip')) $('about-ver-chip').textContent = 'v' + appVersion;
+function setVersionText(ver, isOfficial) {
+  if (typeof isOfficial === 'boolean') appIsOfficial = isOfficial;
+  if (ver) appVersion = String(ver).replace(/^v/i, '');
+  if ($('about-ver-chip')) $('about-ver-chip').textContent = appIsOfficial ? ('v' + appVersion) : (`v${appVersion} · 定制构建`);
   if ($('upd-badge') && !$('upd-badge').classList.contains('upd-new')) {
     $('upd-badge').textContent = '当前 v' + appVersion;
   }
@@ -3215,7 +3294,7 @@ function renderUpdateInfo(info, silent) {
   setCheckBtnBusy(false);
   if ($('btn-apply-update')) $('btn-apply-update').disabled = false;
   if ($('upd-bar')) $('upd-bar').classList.add('hidden');
-  if (info?.currentVersion) setVersionText(info.currentVersion);
+  if (info?.currentVersion) setVersionText(info.currentVersion, info.buildFlavor ? info.buildFlavor === 'Official' : undefined);
 
   const badge = $('upd-badge');
   const status = $('upd-status');
@@ -3246,17 +3325,33 @@ function renderUpdateInfo(info, silent) {
   }
 
   if (info.hasUpdate) {
+    const canApply = info.canApply !== false && appIsOfficial;
     if (dot) dot.classList.remove('hidden');
-    if (badge) { badge.classList.add('upd-new'); badge.textContent = '有新版本 v' + info.latestVersion; }
+    if (badge) {
+      badge.classList.add('upd-new');
+      badge.textContent = canApply ? ('有新版本 v' + info.latestVersion) : ('上游新版 v' + info.latestVersion);
+    }
     const mb = info.assetSize > 0 ? `（约 ${(info.assetSize / 1048576).toFixed(1)} MB）` : '';
-    if (status) status.textContent = `发现新版本 v${info.latestVersion}${mb}`;
-    if (sub) sub.textContent = info.title || '点击「立即更新并重启」即可自动替换，不中断后台服务';
-    if (applyBtn) applyBtn.classList.remove('hidden');
+    if (status) {
+      status.textContent = canApply
+        ? `发现新版本 v${info.latestVersion}${mb}`
+        : `发现上游新版本 v${info.latestVersion}（当前为定制构建，已禁止一键覆盖）`;
+    }
+    if (sub) {
+      sub.textContent = canApply
+        ? (info.title || '点击「立即更新并重启」即可自动替换，不中断后台服务')
+        : '请参考仓库 AGENTS.md 使用 Git 合并上游源码后重新编译，以保留你的客制化改动';
+    }
+    if (applyBtn) applyBtn.classList.toggle('hidden', !canApply);
     if (notes) {
       notes.textContent = info.notes || '';
       notes.classList.toggle('hidden', !info.notes);
     }
-    toast(silent ? `发现新版本 v${info.latestVersion}，可在「关于」页一键更新` : `发现新版本 v${info.latestVersion}`);
+    if (canApply || !silent) {
+      toast(canApply
+        ? (silent ? `发现新版本 v${info.latestVersion}，可在「关于」页一键更新` : `发现新版本 v${info.latestVersion}`)
+        : `发现上游新版本 v${info.latestVersion}（定制构建请通过源码合并升级）`);
+    }
   } else {
     if (dot) dot.classList.add('hidden');
     if (applyBtn) applyBtn.classList.add('hidden');
@@ -3301,8 +3396,13 @@ window.chrome?.webview?.addEventListener('message', (e) => {
   const m = e.data || {};
   if (m.type === 'status') {
     render(m.data || {});
+  } else if (m.type === 'schedule') {
+    scheduleData = m.data || null;
+    if (activePage === 'schedule') renderSchedule();
   } else if (m.type === 'appVersion') {
-    setVersionText(m.version);
+    setVersionText(m.version, m.isOfficial);
+  } else if (m.type === 'hostNotice' && m.text) {
+    toast(m.text);
   } else if (m.type === 'updateInfo') {
     renderUpdateInfo(m.data, !!m.silent);
   } else if (m.type === 'updateProgress') {
@@ -3496,6 +3596,921 @@ const DEMO_LOG_TEXT = [
   '22:45:02 [bridge] [warn] 示例告警：端口探活重连 1/2'
 ].join('\n');
 
+/* ==================== Schedule / Calendar View ==================== */
+const SCHED_ZOOM_LEVELS = [
+  { px: 48, label: '紧凑', icon: 'unfold_less' },
+  { px: 60, label: '标准', icon: 'unfold_more' },
+  { px: 90, label: '展开', icon: 'expand' },
+];
+let schedHourPx = (() => {
+  const saved = Number(localStorage.getItem('jx-sched-zoom'));
+  return SCHED_ZOOM_LEVELS.some((z) => z.px === saved) ? saved : 60;
+})();
+const SCHED_WD_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
+const SCHED_KIND_META = {
+  sleep:      { label: '夜间睡眠', cat: 'sleep',    icon: 'bedtime' },
+  sleep_plan: { label: '睡眠计划', cat: 'sleep',    icon: 'bedtime' },
+  nap:        { label: '小睡',     cat: 'sleep',    icon: 'hotel' },
+  light_rest: { label: '闭眼休息', cat: 'sleep',    icon: 'visibility_off' },
+  stay_up:    { label: '熬夜延迟', cat: 'sleep',    icon: 'schedule' },
+  activity:   { label: '独处时光', cat: 'activity', icon: 'spa' },
+  task:       { label: '交代任务', cat: 'task',     icon: 'assignment' },
+  todo:       { label: '待办提醒', cat: 'todo',     icon: 'notifications_active' },
+};
+
+let scheduleData = null;
+const __initSchedView = params.get('view');
+let schedView = (__initSchedView === 'day' || __initSchedView === 'agenda' || __initSchedView === 'week') ? __initSchedView : 'week';
+let schedFilter = 'all';
+let schedCursor = startOfLocalDay(new Date());
+let schedMiniMonth = new Date(schedCursor.getFullYear(), schedCursor.getMonth(), 1);
+let schedSelectedUid = '';
+let schedSelectedGroupUids = [];
+let schedDidScroll = false;
+if (schedView !== 'week') {
+  document.querySelectorAll('#sched-view-seg .seg').forEach((x) => x.classList.toggle('active', x.dataset.view === schedView));
+}
+
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+function startOfLocalDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+function addDays(d, n) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+}
+function startOfWeekMon(d) {
+  const wd = d.getDay();
+  const diff = wd === 0 ? -6 : 1 - wd;
+  return addDays(d, diff);
+}
+function dayKeyOf(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function fmtClock(ms) {
+  if (!ms) return '--:--';
+  const d = new Date(ms);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+function fmtDur(min) {
+  const m = Math.max(0, Math.round(Number(min) || 0));
+  if (m < 60) return m + ' 分钟';
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  return r ? (h + ' 小时 ' + r + ' 分') : (h + ' 小时');
+}
+function fmtRelTime(ms, nowMs = Date.now()) {
+  const diff = ms - nowMs;
+  const absMin = Math.round(Math.abs(diff) / 60000);
+  if (absMin < 1) return diff >= 0 ? '马上' : '刚刚';
+  if (absMin < 60) return absMin + (diff >= 0 ? ' 分钟后' : ' 分钟前');
+  const h = Math.floor(absMin / 60);
+  if (h < 24) return h + (diff >= 0 ? ' 小时后' : ' 小时前');
+  const d = Math.round(h / 24);
+  return d + (diff >= 0 ? ' 天后' : ' 天前');
+}
+
+function buildDemoSchedule() {
+  const now = Date.now();
+  const base = startOfLocalDay(new Date());
+  const at = (dayOff, h, m) => new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOff, h, m, 0, 0).getTime();
+  const inAfternoon = now >= at(0, 14, 40) && now <= at(0, 22, 40);
+  const taskSt = inAfternoon ? (now - 25 * 60e3) : at(0, 15, 20);
+  const taskEd = inAfternoon ? now : at(0, 16, 15);
+  const taskDur = inAfternoon ? 25 : 55;
+  const todo3At = (now >= at(0, 17, 15) && now < at(0, 20, 30)) ? (now + 45 * 60e3) : at(0, 18, 0);
+  return {
+    outfit: { text: '米色针织开衫、浅灰百褶裙、同色长袜、低马尾', updatedAt: at(0, 9, 40), stale: false },
+    meta: { companionName: '演示伙伴', nowMs: now, hasActivityLog: true, sleepDebtMin: 0 },
+    sleeps: [
+      { kind: 'sleep', text: '晚安，好梦', startedAt: at(-2, 23, 50), endedAt: at(-1, 8, 25), durationMin: 515, planned: false, live: false },
+      { kind: 'sleep', text: '早点睡啦', startedAt: at(-1, 24 + 0, 40), endedAt: at(0, 9, 15), durationMin: 515, planned: false, live: false },
+      { kind: 'sleep_plan', text: '今晚预计睡眠', startedAt: at(0, 24 + 0, 35), endedAt: at(1, 8, 55), durationMin: 500, planned: true, live: false, custom: false },
+      { kind: 'stay_up', text: '陪你多聊了会儿天', fromMs: at(0, 23, 55), toMs: at(0, 24 + 0, 35), startedAt: at(0, 24 + 0, 35), endedAt: at(0, 24 + 0, 35), durationMin: 0, planned: false, live: false },
+    ],
+    activities: [
+      { kind: 'activity', text: '在逛 Pixiv 日榜', progress: '挑了 3 张软萌插画存着', reportToOwner: false, startedAt: at(-1, 14, 15), endedAt: at(-1, 15, 25), durationMin: 70, reason: 'wake:private', source: 'agent', live: false },
+      { kind: 'nap', text: '小睡', progress: '', reportToOwner: false, startedAt: at(-1, 16, 10), endedAt: at(-1, 16, 55), durationMin: 45, reason: 'settled', relieved: 11, live: false },
+      { kind: 'activity', text: '在窝着听歌写日记', progress: '顺手整理今天心情', reportToOwner: false, startedAt: at(-1, 20, 30), endedAt: at(-1, 21, 15), durationMin: 45, reason: 'clear', source: 'agent', live: false },
+      { kind: 'activity', text: '在刷 B 站收藏夹', progress: '看了两个手工测评', reportToOwner: false, startedAt: at(0, 10, 20), endedAt: at(0, 11, 5), durationMin: 45, reason: 'wake:private', source: 'auto', live: false },
+      { kind: 'light_rest', text: '闭眼休息', progress: '', reportToOwner: false, startedAt: at(0, 13, 30), endedAt: at(0, 14, 5), durationMin: 35, reason: 'settled', relieved: 4, live: false },
+      { kind: 'task', text: '整理本周图库精选', progress: '已挑出 6 张准备拼页汇报', reportToOwner: true, startedAt: taskSt, endedAt: taskEd, durationMin: taskDur, reason: '', source: 'agent', live: inAfternoon },
+    ],
+    todos: [
+      { id: 'Tdemo1', text: '提醒早上喝温水', atMs: at(-1, 9, 30), done: true, fired: true, wakeMe: false },
+      { id: 'Tdemo2', text: '起床闹钟 · 准备出门', atMs: at(0, 9, 10), done: true, fired: true, wakeMe: true },
+      { id: 'Tdemo3', text: '傍晚提醒休息一下眼睛', atMs: todo3At, done: false, fired: false, wakeMe: false },
+      { id: 'Tdemo4', text: '晚饭后发今日日记摘要', atMs: at(0, 21, 30), done: false, fired: false, wakeMe: false },
+      { id: 'Tdemo5', text: '明早 08:50 闹钟', atMs: at(1, 8, 50), done: false, fired: false, wakeMe: true },
+    ],
+  };
+}
+
+function normalizeScheduleEvents(data) {
+  if (!data) return [];
+  const out = [];
+  let seq = 0;
+
+  const sleepEvents = [];
+  const rawSleeps = Array.isArray(data.sleeps) ? data.sleeps : [];
+  for (const s of rawSleeps) {
+    if (!s || s.kind === 'stay_up') continue;
+    const kind = s.kind === 'sleep_plan' ? 'sleep_plan' : 'sleep';
+    const st = Number(s.startedAt) || 0;
+    const ed = Math.max(st + 15 * 60e3, Number(s.endedAt) || st);
+    if (!st) continue;
+    sleepEvents.push({
+      uid: 'sl-' + (++seq),
+      subKind: kind,
+      cat: 'sleep',
+      title: s.text || (kind === 'sleep_plan' ? '今晚预计睡眠' : '夜间睡眠'),
+      sub: fmtDur(s.durationMin || Math.round((ed - st) / 60e3)),
+      startMs: st,
+      endMs: ed,
+      isPoint: false,
+      planned: !!s.planned,
+      live: !!s.live,
+      done: false,
+      wakeMe: false,
+      reportToOwner: false,
+      delays: [],
+      raw: s,
+    });
+  }
+  for (const s of rawSleeps) {
+    if (!s || s.kind !== 'stay_up') continue;
+    const toMs = Number(s.toMs || s.startedAt) || 0;
+    const fromMs = Number(s.fromMs) || 0;
+    if (!toMs && !fromMs) continue;
+    let best = null;
+    let bestDiff = Infinity;
+    for (const ev of sleepEvents) {
+      const diff = Math.abs(ev.startMs - toMs);
+      if (toMs > 0 && diff <= 35 * 60e3 && diff < bestDiff) {
+        best = ev;
+        bestDiff = diff;
+      }
+    }
+    if (best) {
+      best.delays.push({
+        text: s.text || '推迟入睡',
+        fromMs,
+        toMs: toMs || best.startMs,
+      });
+    } else {
+      const anchor = fromMs > 0 ? fromMs : toMs;
+      sleepEvents.push({
+        uid: 'sl-' + (++seq),
+        subKind: 'stay_up',
+        cat: 'sleep',
+        title: s.text || '推迟入睡',
+        sub: '延后至 ' + fmtClock(toMs || anchor),
+        startMs: anchor,
+        endMs: anchor + 20 * 60e3,
+        isPoint: true,
+        planned: false,
+        live: false,
+        done: false,
+        wakeMe: false,
+        reportToOwner: false,
+        delays: [],
+        raw: s,
+      });
+    }
+  }
+  for (const ev of sleepEvents) out.push(ev);
+
+  const actSorted = (Array.isArray(data.activities) ? data.activities : [])
+    .filter((a) => Number(a?.startedAt) > 0)
+    .sort((a, b) => Number(a.startedAt) - Number(b.startedAt));
+  let prevTask = null;
+  for (const a of actSorted) {
+    const kind = SCHED_KIND_META[a.kind] ? a.kind : (a.reportToOwner ? 'task' : 'activity');
+    const meta = SCHED_KIND_META[kind];
+    const st = Number(a.startedAt) || 0;
+    const ed = Math.max(st + 60e3, Number(a.endedAt) || st);
+    if (!st) continue;
+    const step = {
+      text: a.text || meta.label,
+      progress: a.progress || '',
+      startedAt: st,
+      endedAt: ed,
+      durationMin: Number(a.durationMin || Math.round((ed - st) / 60e3)),
+    };
+    if (
+      prevTask
+      && kind === 'task'
+      && prevTask.raw?.reason === 'replaced'
+      && st - prevTask.endMs <= 2 * 60e3
+      && st >= prevTask.startMs
+    ) {
+      prevTask.steps.push(step);
+      prevTask.endMs = Math.max(prevTask.endMs, ed);
+      prevTask.title = a.text || prevTask.title;
+      prevTask.sub = a.progress || fmtDur(Math.round((prevTask.endMs - prevTask.startMs) / 60e3));
+      prevTask.live = prevTask.live || !!a.live;
+      prevTask.raw = a;
+      continue;
+    }
+    const ev = {
+      uid: 'act-' + (++seq),
+      subKind: kind,
+      cat: meta.cat,
+      title: a.text || meta.label,
+      sub: a.progress || fmtDur(a.durationMin || Math.round((Number(a.endedAt || ed) - st) / 60e3)),
+      startMs: st,
+      endMs: ed,
+      isPoint: false,
+      planned: false,
+      live: !!a.live,
+      done: false,
+      wakeMe: false,
+      reportToOwner: !!a.reportToOwner,
+      steps: kind === 'task' ? [step] : null,
+      raw: a,
+    };
+    out.push(ev);
+    prevTask = kind === 'task' ? ev : null;
+  }
+
+  for (const t of (Array.isArray(data.todos) ? data.todos : [])) {
+    const st = Number(t.atMs) || 0;
+    if (!st) continue;
+    out.push({
+      uid: 'td-' + (t.id || (++seq)),
+      subKind: 'todo',
+      cat: 'todo',
+      title: t.text || '待办事项',
+      sub: (t.wakeMe ? '闹钟提醒 · ' : '') + fmtClock(st),
+      startMs: st,
+      endMs: st + 20 * 60e3,
+      isPoint: true,
+      planned: !t.done && !t.fired && st > Date.now(),
+      live: false,
+      done: !!t.done,
+      wakeMe: !!t.wakeMe,
+      reportToOwner: false,
+      raw: t,
+    });
+  }
+
+  return out.sort((a, b) => a.startMs - b.startMs);
+}
+
+function splitEventsByDay(events) {
+  const byDay = new Map();
+  for (const ev of events) {
+    let cur = startOfLocalDay(new Date(ev.startMs));
+    const endDay = startOfLocalDay(new Date(Math.max(ev.startMs, ev.endMs - 1)));
+    let guard = 0;
+    while (cur <= endDay && guard++ < 7) {
+      const ds = cur.getTime();
+      const de = addDays(cur, 1).getTime();
+      const segStart = Math.max(ev.startMs, ds);
+      const segEnd = Math.min(ev.endMs, de);
+      if (segEnd > segStart || ev.isPoint) {
+        const k = dayKeyOf(cur);
+        if (!byDay.has(k)) byDay.set(k, []);
+        byDay.get(k).push({
+          ev,
+          dayStart: ds,
+          segStart,
+          segEnd: Math.max(segStart + 60e3, segEnd),
+        });
+      }
+      cur = addDays(cur, 1);
+    }
+  }
+  return byDay;
+}
+
+function layoutLaneGroup(segs) {
+  if (!segs.length) return [];
+  const sorted = [...segs].sort((a, b) => a.segStart - b.segStart || (b.segEnd - b.segStart) - (a.segEnd - a.segStart));
+  const placed = [];
+  let cluster = [];
+  let clusterEnd = -1;
+
+  const flushCluster = () => {
+    if (!cluster.length) return;
+    const cols = [];
+    for (const item of cluster) {
+      let cIdx = cols.findIndex((endMs) => endMs <= item.segStart);
+      if (cIdx === -1) {
+        cIdx = cols.length;
+        cols.push(item.segEnd);
+      } else {
+        cols[cIdx] = item.segEnd;
+      }
+      item.col = cIdx;
+    }
+    const totalCols = cols.length;
+    for (const item of cluster) {
+      item.totalCols = totalCols;
+      placed.push(item);
+    }
+    cluster = [];
+  };
+
+  for (const s of sorted) {
+    if (cluster.length && s.segStart >= clusterEnd) flushCluster();
+    cluster.push({ ...s, col: 0, totalCols: 1, overlay: false });
+    if (s.segEnd > clusterEnd) clusterEnd = s.segEnd;
+  }
+  flushCluster();
+  return placed;
+}
+
+function layoutDaySegments(segs, isDay = false) {
+  if (!segs.length) return [];
+  const durSegs = segs.filter((s) => !s.ev.isPoint);
+  const ptSegs = segs.filter((s) => s.ev.isPoint);
+  const placedDur = layoutLaneGroup(durSegs);
+  let placedPt;
+  if (!isDay) {
+    const ptSorted = [...ptSegs].sort((a, b) => a.segStart - b.segStart);
+    placedPt = [];
+    for (const s of ptSorted) {
+      const last = placedPt[placedPt.length - 1];
+      if (last && s.segStart - last.segStart <= 18 * 60e3) {
+        last.groupEvs.push(s.ev);
+        last.segEnd = Math.max(last.segEnd, s.segEnd);
+      } else {
+        placedPt.push({ ...s, groupEvs: [s.ev], col: 0, totalCols: 1, overlay: false });
+      }
+    }
+  } else {
+    placedPt = layoutLaneGroup(ptSegs).map((p) => ({ ...p, groupEvs: [p.ev] }));
+  }
+  for (const p of placedPt) {
+    p.overlay = durSegs.some((d) => p.segStart < d.segEnd && p.segEnd > d.segStart);
+  }
+  return [...placedDur, ...placedPt];
+}
+
+function scrollSchedToNow() {
+  const box = $('sched-grid-scroll');
+  if (!box) return;
+  const h = new Date().getHours();
+  box.scrollTop = Math.max(0, (h - 2) * schedHourPx);
+}
+
+function renderSchedule() {
+  const raw = scheduleData || { todos: [], activities: [], sleeps: [], outfit: null, meta: {} };
+  const allEvents = normalizeScheduleEvents(raw);
+  const events = schedFilter === 'all' ? allEvents : allEvents.filter((e) => e.cat === schedFilter);
+  const byDayAll = splitEventsByDay(allEvents);
+  const byDay = splitEventsByDay(events);
+
+  // Period title
+  const titleEl = $('sched-title');
+  if (titleEl) {
+    if (schedView === 'week') {
+      const ws = startOfWeekMon(schedCursor);
+      const we = addDays(ws, 6);
+      const sameMonth = ws.getMonth() === we.getMonth();
+      titleEl.textContent = sameMonth
+        ? `${ws.getFullYear()} 年 ${ws.getMonth() + 1} 月 · 第 ${ws.getDate()}–${we.getDate()} 日`
+        : `${ws.getMonth() + 1}月${ws.getDate()}日 – ${we.getMonth() + 1}月${we.getDate()}日`;
+    } else if (schedView === 'day') {
+      titleEl.textContent = `${schedCursor.getFullYear()} 年 ${schedCursor.getMonth() + 1} 月 ${schedCursor.getDate()} 日（周${SCHED_WD_SHORT[schedCursor.getDay()]}）`;
+    } else {
+      titleEl.textContent = `${schedCursor.getFullYear()} 年 ${schedCursor.getMonth() + 1} 月 · 日程列表`;
+    }
+  }
+
+  // Outfit badge & hover popover
+  const outWrap = $('sched-outfit-wrap');
+  const outLbl = $('sched-outfit-label');
+  const outTitle = $('sched-outfit-pop-title');
+  const outTime = $('sched-outfit-pop-time');
+  const outTxt = $('sched-outfit-text');
+  if (outWrap && outTxt) {
+    if (raw.outfit && raw.outfit.text) {
+      outWrap.classList.remove('hidden');
+      if (outLbl) outLbl.textContent = raw.outfit.stale ? '上次穿搭' : '今日穿搭';
+      if (outTitle) outTitle.textContent = raw.outfit.stale ? '上次穿搭（待更新）' : '今日穿搭';
+      if (outTime) outTime.textContent = raw.outfit.updatedAt ? (fmtClock(raw.outfit.updatedAt) + ' 更新') : '';
+      outTxt.textContent = raw.outfit.text;
+    } else {
+      outWrap.classList.add('hidden');
+    }
+  }
+
+  const calWrap = $('sched-cal-wrap');
+  const agWrap = $('sched-agenda');
+  if (schedView === 'agenda') {
+    calWrap?.classList.add('hidden');
+    agWrap?.classList.remove('hidden');
+    renderSchedAgenda(events, byDay);
+  } else {
+    calWrap?.classList.remove('hidden');
+    agWrap?.classList.add('hidden');
+    renderSchedWeekOrDay(byDay);
+  }
+
+  renderSchedMiniCal(byDayAll);
+  renderSchedDetail(allEvents, byDayAll, raw);
+  renderSchedUpcoming(allEvents);
+}
+
+function renderSchedWeekOrDay(byDay) {
+  const headEl = $('sched-col-head');
+  const gridEl = $('sched-grid');
+  if (!headEl || !gridEl) return;
+
+  const isDay = schedView === 'day';
+  headEl.classList.toggle('is-day', isDay);
+  gridEl.classList.toggle('is-day', isDay);
+  gridEl.style.height = (24 * schedHourPx) + 'px';
+
+  const days = isDay ? [schedCursor] : Array.from({ length: 7 }, (_, i) => addDays(startOfWeekMon(schedCursor), i));
+  const todayKey = dayKeyOf(new Date());
+  const selKey = dayKeyOf(schedCursor);
+
+  let headHtml = '<div class="sched-tz">GMT+8</div>';
+  for (const d of days) {
+    const k = dayKeyOf(d);
+    const cls = ['sched-day-hd'];
+    if (k === todayKey) cls.push('is-today');
+    if (k === selKey) cls.push('is-sel');
+    headHtml += `<div class="${cls.join(' ')}" data-day="${k}"><span class="sched-day-wd">周${SCHED_WD_SHORT[d.getDay()]}</span><span class="sched-day-num">${d.getDate()}</span></div>`;
+  }
+  headEl.innerHTML = headHtml;
+
+  let hoursHtml = '<div class="sched-hours">';
+  for (let h = 1; h < 24; h++) {
+    hoursHtml += `<div class="sched-hr-lbl" style="top:${h * schedHourPx}px">${String(h).padStart(2, '0')}:00</div>`;
+  }
+  hoursHtml += '</div>';
+
+  const now = new Date();
+  const nowTop = (now.getHours() + now.getMinutes() / 60) * schedHourPx;
+  let colsHtml = '';
+  for (const d of days) {
+    const k = dayKeyOf(d);
+    const isToday = k === todayKey;
+    colsHtml += `<div class="sched-day-col${isToday ? ' is-today' : ''}" data-day="${k}">`;
+    for (let h = 1; h < 24; h++) {
+      colsHtml += `<div class="sched-hr-line" style="top:${h * schedHourPx}px"></div>`;
+    }
+    if (isToday) {
+      colsHtml += `<div class="sched-now-line" id="sched-now-line" style="top:${nowTop.toFixed(1)}px"></div>`;
+    }
+    const rawSegs = layoutDaySegments(byDay.get(k) || [], isDay);
+    const segs = rawSegs.map((seg) => {
+      const topMin = (seg.segStart - seg.dayStart) / 60000;
+      const durMin = (seg.segEnd - seg.segStart) / 60000;
+      const topPx = Math.max(0, (topMin / 60) * schedHourPx);
+      const rawHeightPx = Math.max(20, (durMin / 60) * schedHourPx - 2);
+      return { ...seg, topPx, rawHeightPx, visualTop: topPx, visualHeight: rawHeightPx, headerPushPx: 0 };
+    });
+    const laneGroups = new Map();
+    for (const seg of segs) {
+      const laneKey = (seg.ev.isPoint ? 'pt:' : 'dur:') + seg.col;
+      if (!laneGroups.has(laneKey)) laneGroups.set(laneKey, []);
+      laneGroups.get(laneKey).push(seg);
+    }
+    for (const laneItems of laneGroups.values()) {
+      laneItems.sort((a, b) => a.topPx - b.topPx);
+      let prevBottom = -999;
+      for (const cur of laneItems) {
+        if (cur.visualTop < prevBottom + 2) {
+          cur.visualTop = prevBottom + 2;
+          cur.visualHeight = Math.max(20, (cur.topPx + cur.rawHeightPx) - cur.visualTop);
+        }
+        prevBottom = cur.visualTop + cur.visualHeight;
+      }
+    }
+    const overlayPts = segs.filter((s) => s.overlay && s.ev.isPoint);
+    if (overlayPts.length) {
+      for (const seg of segs) {
+        if (seg.ev.isPoint) continue;
+        const dLeft = (seg.col / seg.totalCols) * 100;
+        const dRight = ((seg.col + 1) / seg.totalCols) * 100;
+        let maxOverlayBottom = -1;
+        for (const p of overlayPts) {
+          const pLeft = (p.col / p.totalCols) * 100;
+          const pRight = ((p.col + 1) / p.totalCols) * 100;
+          if (pLeft < dRight && dLeft < pRight && p.visualTop < seg.visualTop + 36 && (p.visualTop + p.visualHeight) > seg.visualTop) {
+            maxOverlayBottom = Math.max(maxOverlayBottom, p.visualTop + p.visualHeight);
+          }
+        }
+        if (maxOverlayBottom > seg.visualTop) {
+          seg.headerPushPx = Math.max(0, Math.min(maxOverlayBottom + 4 - seg.visualTop, Math.max(0, seg.visualHeight - 24)));
+        }
+      }
+    }
+    for (const seg of segs) {
+      const ev = seg.ev;
+      const grp = Array.isArray(seg.groupEvs) && seg.groupEvs.length ? seg.groupEvs : [ev];
+      const isGrouped = grp.length > 1;
+      const topPx = seg.visualTop;
+      const heightPx = seg.visualHeight;
+      const widthPct = 100 / seg.totalCols;
+      const leftPct = seg.col * widthPct;
+      const cls = ['sched-ev', 'ev-' + ev.subKind];
+      if (seg.overlay) cls.push('is-overlay');
+      if (ev.planned) cls.push('is-planned');
+      if (isGrouped ? grp.every((g) => g.done) : ev.done) cls.push('is-done');
+      if (isGrouped ? grp.some((g) => g.wakeMe) : ev.wakeMe) cls.push('wake-me');
+      const groupUids = grp.map((g) => g.uid);
+      const isSel = isGrouped
+        ? (schedSelectedGroupUids.length === groupUids.length && groupUids.every((id, idx) => schedSelectedGroupUids[idx] === id))
+        : (schedSelectedGroupUids.length <= 1 && ev.uid === schedSelectedUid);
+      if (isSel) cls.push('is-sel');
+      const hasDelay = Array.isArray(ev.delays) && ev.delays.length > 0;
+      const timeTxt = ev.isPoint
+        ? fmtClock(ev.startMs)
+        : `${fmtClock(ev.startMs)}–${fmtClock(ev.endMs)}` + (ev.steps && ev.steps.length > 1 ? ` · ${ev.steps.length} 段` : '');
+      const liveDot = ev.live ? '<i class="sched-ev-live" title="进行中"></i>' : '';
+      const badge = isGrouped
+        ? `<span class="sched-ev-badge">+${grp.length - 1}</span>`
+        : (ev.steps && ev.steps.length > 1
+            ? `<span class="sched-ev-badge">${ev.steps.length}步</span>`
+            : (hasDelay ? `<span class="sched-ev-badge is-delay">${ev.delays.length > 1 ? '延后×' + ev.delays.length : '延后'}</span>` : ''));
+      const tipText = isGrouped
+        ? `${fmtClock(ev.startMs)} · ${grp.length} 条待办：${grp.map((g) => g.title).join(' / ')}`
+        : `${timeTxt} · ${ev.title}${hasDelay ? '（已延后）' : ''}`;
+      const grpAttr = isGrouped ? ` data-group-uids="${escHtml(groupUids.join(','))}"` : '';
+      const padStyle = seg.headerPushPx > 0 ? `padding-top:${(3 + seg.headerPushPx).toFixed(1)}px;` : '';
+      colsHtml += `<div class="${cls.join(' ')}" data-uid="${escHtml(ev.uid)}"${grpAttr} style="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct.toFixed(2)}% + 2px);width:calc(${widthPct.toFixed(2)}% - 4px);${padStyle}" title="${escHtml(tipText)}">`
+        + `<div class="sched-ev-t">${liveDot}<span class="sched-ev-title">${escHtml(ev.title)}</span>${badge}</div>`
+        + ((heightPx - seg.headerPushPx) >= 36 ? `<div class="sched-ev-time">${escHtml(timeTxt)}</div>` : '')
+        + `</div>`;
+    }
+    colsHtml += '</div>';
+  }
+  gridEl.innerHTML = hoursHtml + colsHtml;
+
+  headEl.querySelectorAll('.sched-day-hd').forEach((el) => {
+    el.addEventListener('click', () => {
+      const [y, m, dd] = el.dataset.day.split('-').map(Number);
+      schedCursor = new Date(y, m - 1, dd);
+      schedMiniMonth = new Date(y, m - 1, 1);
+      schedSelectedUid = '';
+      schedSelectedGroupUids = [];
+      renderSchedule();
+    });
+  });
+  gridEl.querySelectorAll('.sched-ev').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const grpStr = el.dataset.groupUids || '';
+      schedSelectedGroupUids = grpStr ? grpStr.split(',').filter(Boolean) : [];
+      schedSelectedUid = el.dataset.uid || '';
+      renderSchedule();
+    });
+  });
+  gridEl.querySelectorAll('.sched-day-col').forEach((el) => {
+    el.addEventListener('click', () => {
+      const [y, m, dd] = el.dataset.day.split('-').map(Number);
+      schedCursor = new Date(y, m - 1, dd);
+      schedSelectedUid = '';
+      schedSelectedGroupUids = [];
+      renderSchedule();
+    });
+  });
+}
+
+function renderSchedAgenda(events, byDay) {
+  const box = $('sched-agenda');
+  if (!box) return;
+  const centerStart = addDays(schedCursor, -14).getTime();
+  const centerEnd = addDays(schedCursor, 21).getTime();
+  const keys = [...byDay.keys()].sort().filter((k) => {
+    const [y, m, d] = k.split('-').map(Number);
+    const ms = new Date(y, m - 1, d).getTime();
+    return ms >= centerStart && ms <= centerEnd;
+  });
+  if (!keys.length) {
+    box.innerHTML = '<div class="sched-empty">前后两周内暂无匹配的日程记录<br><small>独处时光、睡眠块和待办会自动汇总到这里</small></div>';
+    return;
+  }
+  const todayKey = dayKeyOf(new Date());
+  let html = '';
+  for (const k of keys) {
+    const [y, m, d] = k.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    const isToday = k === todayKey;
+    const seenUids = new Set();
+    const items = (byDay.get(k) || []).filter((s) => {
+      if (seenUids.has(s.ev.uid)) return false;
+      seenUids.add(s.ev.uid);
+      return true;
+    }).sort((a, b) => a.segStart - b.segStart);
+    html += `<div class="sched-ag-day"><div class="sched-ag-head${isToday ? ' is-today' : ''}"><span>${m} 月 ${d} 日 · 周${SCHED_WD_SHORT[dt.getDay()]}${isToday ? '（今天）' : ''}</span><span style="margin-left:auto;font-weight:400">${items.length} 项</span></div>`;
+    for (const s of items) {
+      const ev = s.ev;
+      const meta = SCHED_KIND_META[ev.subKind] || { label: '日程' };
+      const segEndTxt = s.segEnd >= s.dayStart + 86400e3 ? '24:00' : fmtClock(s.segEnd);
+      const tStr = ev.isPoint ? fmtClock(ev.startMs) : `${fmtClock(s.segStart)}–${segEndTxt}`;
+      const cls = ['sched-ag-row', 'ev-' + ev.subKind];
+      if (ev.uid === schedSelectedUid) cls.push('is-sel');
+      html += `<div class="${cls.join(' ')}" data-uid="${escHtml(ev.uid)}">`
+        + `<span class="sched-ag-time">${escHtml(tStr)}</span>`
+        + `<i class="sched-ag-dot"></i>`
+        + `<span class="sched-ag-txt${ev.done ? ' is-done' : ''}">${escHtml(ev.title)}</span>`
+        + `<span class="sched-ag-tag">${escHtml(ev.live ? '进行中' : (ev.planned ? '计划中' : meta.label))}</span>`
+        + `</div>`;
+    }
+    html += '</div>';
+  }
+  box.innerHTML = html;
+  box.querySelectorAll('.sched-ag-row').forEach((row) => {
+    row.addEventListener('click', () => {
+      schedSelectedUid = row.dataset.uid || '';
+      schedSelectedGroupUids = [];
+      renderSchedule();
+    });
+  });
+}
+
+function renderSchedMiniCal(byDayAll) {
+  const titleEl = $('sched-mini-title');
+  const gridEl = $('sched-mini-grid');
+  if (!titleEl || !gridEl) return;
+  const y = schedMiniMonth.getFullYear();
+  const m = schedMiniMonth.getMonth();
+  titleEl.textContent = `${y} 年 ${m + 1} 月`;
+
+  const first = new Date(y, m, 1);
+  const start = startOfWeekMon(first);
+  const todayKey = dayKeyOf(new Date());
+  const selKey = dayKeyOf(schedCursor);
+  const weekStart = startOfWeekMon(schedCursor).getTime();
+  const weekEnd = addDays(startOfWeekMon(schedCursor), 6).getTime();
+
+  let html = '';
+  for (let i = 0; i < 42; i++) {
+    const d = addDays(start, i);
+    const k = dayKeyOf(d);
+    const ms = d.getTime();
+    const cls = ['sched-mini-cell'];
+    if (d.getMonth() !== m) cls.push('is-out');
+    if (k === todayKey) cls.push('is-today');
+    else if (k === selKey) cls.push('is-sel');
+    else if (schedView === 'week' && ms >= weekStart && ms <= weekEnd) cls.push('is-week');
+    const hasEv = byDayAll.has(k);
+    html += `<button class="${cls.join(' ')}" data-day="${k}">${d.getDate()}${hasEv ? '<i class="sched-mini-dot"></i>' : ''}</button>`;
+  }
+  gridEl.innerHTML = html;
+  gridEl.querySelectorAll('.sched-mini-cell').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [yy, mm, dd] = btn.dataset.day.split('-').map(Number);
+      schedCursor = new Date(yy, mm - 1, dd);
+      schedMiniMonth = new Date(yy, mm - 1, 1);
+      schedSelectedUid = '';
+      schedSelectedGroupUids = [];
+      renderSchedule();
+    });
+  });
+}
+
+function renderSchedDetail(allEvents, byDayAll, raw) {
+  const headEl = $('sched-detail-head');
+  const metaEl = $('sched-detail-meta');
+  const bodyEl = $('sched-detail-body');
+  if (!headEl || !metaEl || !bodyEl) return;
+
+  const grpItems = schedSelectedGroupUids.length > 1
+    ? schedSelectedGroupUids.map((id) => allEvents.find((e) => e.uid === id)).filter(Boolean)
+    : [];
+  if (grpItems.length > 1) {
+    headEl.textContent = `同刻待办（${grpItems.length} 条）`;
+    const first = grpItems[0];
+    const dObj = new Date(first.startMs);
+    metaEl.textContent = `${dObj.getMonth() + 1}月${dObj.getDate()}日 ${fmtClock(first.startMs)}`;
+    bodyEl.innerHTML = `<div class="sched-steps-list">${grpItems.map((it) => {
+      const tag = it.done ? '已完成' : (it.wakeMe ? '闹钟' : '待办');
+      return `<div class="sched-group-item">`
+        + `<div class="sched-step-top"><span>${escHtml(fmtClock(it.startMs) + ' · ' + tag)}</span><small>${it.done ? '✓' : (it.wakeMe ? '⏰' : '•')}</small></div>`
+        + `<div class="sched-step-note">${escHtml(it.title)}</div>`
+        + `</div>`;
+    }).join('')}</div>`;
+    return;
+  }
+
+  const sel = schedSelectedUid ? allEvents.find((e) => e.uid === schedSelectedUid) : null;
+  if (sel) {
+    const meta = SCHED_KIND_META[sel.subKind] || { label: '日程', icon: 'event' };
+    headEl.textContent = meta.label;
+    const stepCount = Array.isArray(sel.steps) ? sel.steps.length : 0;
+    const delayCount = Array.isArray(sel.delays) ? sel.delays.length : 0;
+    const baseStatus = stepCount > 1
+      ? `${sel.live ? '进行中 · ' : ''}${stepCount} 段进展`
+      : (sel.live ? '进行中' : (sel.done ? '已完成' : (sel.planned ? '未到点' : '已记录')));
+    metaEl.textContent = delayCount > 0
+      ? `已延后${delayCount > 1 ? '×' + delayCount : ''} · ${baseStatus}`
+      : baseStatus;
+    const dObj = new Date(sel.startMs);
+    const dateTxt = `${dObj.getMonth() + 1}月${dObj.getDate()}日 周${SCHED_WD_SHORT[dObj.getDay()]}`;
+    const timeTxt = sel.isPoint ? fmtClock(sel.startMs) : `${fmtClock(sel.startMs)} → ${fmtClock(sel.endMs)}（${fmtDur(Math.round((sel.endMs - sel.startMs) / 60e3))}）`;
+    let rows = `<div class="sched-det-title">${escHtml(sel.title)}</div>`;
+    rows += `<div class="sched-det-row"><span class="ms">schedule</span><span>${escHtml(dateTxt + ' · ' + timeTxt)}</span></div>`;
+    if (delayCount > 0) {
+      if (delayCount === 1) {
+        const dl = sel.delays[0];
+        const span = dl.fromMs > 0 ? `（${fmtClock(dl.fromMs)} → ${fmtClock(dl.toMs)}）` : `（推迟至 ${fmtClock(dl.toMs)}）`;
+        rows += `<div class="sched-det-row"><span class="ms">update</span><span>延后原因：${escHtml(dl.text + span)}</span></div>`;
+      } else {
+        rows += `<div class="sched-steps-list">${sel.delays.map((dl) => {
+          const span = dl.fromMs > 0 ? `${fmtClock(dl.fromMs)} → ${fmtClock(dl.toMs)}` : `→ ${fmtClock(dl.toMs)}`;
+          return `<div class="sched-step-item">`
+            + `<div class="sched-step-top"><span>推迟入睡</span><small>${escHtml(span)}</small></div>`
+            + `<div class="sched-step-note">${escHtml(dl.text)}</div>`
+            + `</div>`;
+        }).join('')}</div>`;
+      }
+    }
+    if (stepCount > 1) {
+      rows += `<div class="sched-steps-list">${sel.steps.map((stItem) => {
+        const spanTxt = `${fmtClock(stItem.startedAt)}–${fmtClock(stItem.endedAt)}`;
+        return `<div class="sched-step-item">`
+          + `<div class="sched-step-top"><span>${escHtml(stItem.text)}</span><small>${escHtml(spanTxt)}</small></div>`
+          + (stItem.progress ? `<div class="sched-step-note">${escHtml(stItem.progress)}</div>` : '')
+          + `</div>`;
+      }).join('')}</div>`;
+    } else if (sel.raw?.progress) {
+      rows += `<div class="sched-det-row"><span class="ms">pending_actions</span><span>进展：${escHtml(sel.raw.progress)}</span></div>`;
+    }
+    if (sel.wakeMe) {
+      rows += `<div class="sched-det-row"><span class="ms">alarm</span><span>起床闹钟（睡眠期间到点会直接唤醒）</span></div>`;
+    }
+    if (sel.reportToOwner) {
+      rows += `<div class="sched-det-row"><span class="ms">assignment_ind</span><span>你交代的持续跟进任务（聊天不打断）</span></div>`;
+    }
+    if (Number(sel.raw?.relieved || 0) > 0) {
+      rows += `<div class="sched-det-row"><span class="ms">battery_charging_full</span><span>已抵扣睡眠债 ${Number(sel.raw.relieved)} 分钟</span></div>`;
+    }
+    if (sel.raw?.reason) {
+      rows += `<div class="sched-det-row"><span class="ms">info</span><span>收尾原因：${escHtml(sel.raw.reason)}</span></div>`;
+    }
+    bodyEl.innerHTML = rows;
+    return;
+  }
+
+  const k = dayKeyOf(schedCursor);
+  const segs = byDayAll.get(k) || [];
+  const seen = new Set();
+  let sleepMin = 0, soloCnt = 0, todoCnt = 0, todoDone = 0;
+  for (const s of segs) {
+    const ev = s.ev;
+    const dMin = Math.round((s.segEnd - s.segStart) / 60000);
+    if (ev.cat === 'sleep' && ev.subKind !== 'stay_up' && !ev.planned) sleepMin += dMin;
+    if (seen.has(ev.uid)) continue;
+    seen.add(ev.uid);
+    if (ev.cat === 'activity' || ev.cat === 'task') soloCnt++;
+    if (ev.cat === 'todo') { todoCnt++; if (ev.done) todoDone++; }
+  }
+  headEl.textContent = k === dayKeyOf(new Date()) ? '今日概览' : `${schedCursor.getMonth() + 1}月${schedCursor.getDate()}日概览`;
+  metaEl.textContent = seen.size + ' 条记录';
+  let html = `<div class="sched-sum-grid">`
+    + `<div class="sched-sum-box"><small>当日睡眠/小憩</small><strong>${sleepMin ? fmtDur(sleepMin) : '暂无'}</strong></div>`
+    + `<div class="sched-sum-box"><small>独处 / 任务</small><strong>${soloCnt} 段</strong></div>`
+    + `<div class="sched-sum-box"><small>待办进度</small><strong>${todoCnt ? (todoDone + '/' + todoCnt) : '0 项'}</strong></div>`
+    + `<div class="sched-sum-box"><small>睡眠债</small><strong>${Number(raw?.meta?.sleepDebtMin || 0)} 分钟</strong></div>`
+    + `</div>`;
+  if (raw?.meta && raw.meta.hasActivityLog === false) {
+    html += `<div class="sched-hint">提示：桥接日志正从今天起开始积累 <code>activity-log.jsonl</code>，之后的每次独处、任务和小睡都会自动落到日历上。</div>`;
+  } else {
+    html += `<div class="sched-hint">点击左侧任意日程块，可在此查看详细进展与时长记录。</div>`;
+  }
+  bodyEl.innerHTML = html;
+}
+
+function renderSchedUpcoming(allEvents) {
+  const metaEl = $('sched-up-meta');
+  const listEl = $('sched-up-list');
+  if (!metaEl || !listEl) return;
+  const now = Date.now();
+  const pending = allEvents
+    .filter((e) => e.cat === 'todo' && !e.done)
+    .sort((a, b) => a.startMs - b.startMs);
+  metaEl.textContent = pending.length + ' 项待办';
+  if (!pending.length) {
+    listEl.innerHTML = '<div class="sched-empty" style="padding:14px 8px">当前没有未完成的待办或闹钟</div>';
+    return;
+  }
+  listEl.innerHTML = pending.slice(0, 12).map((ev) => {
+    const dt = new Date(ev.startMs);
+    const when = `${dt.getMonth() + 1}/${dt.getDate()} ${fmtClock(ev.startMs)} · ${fmtRelTime(ev.startMs, now)}`;
+    return `<div class="sched-up-item" data-uid="${escHtml(ev.uid)}" data-ms="${ev.startMs}">`
+      + `<div class="sched-up-top"><span>${ev.wakeMe ? '⏰ 闹钟 · ' : ''}${escHtml(when)}</span></div>`
+      + `<div class="sched-up-txt">${escHtml(ev.title)}</div>`
+      + `</div>`;
+  }).join('');
+  listEl.querySelectorAll('.sched-up-item').forEach((el) => {
+    el.addEventListener('click', () => {
+      const ms = Number(el.dataset.ms) || Date.now();
+      schedCursor = startOfLocalDay(new Date(ms));
+      schedMiniMonth = new Date(schedCursor.getFullYear(), schedCursor.getMonth(), 1);
+      schedSelectedUid = el.dataset.uid || '';
+      schedSelectedGroupUids = [];
+      renderSchedule();
+    });
+  });
+}
+
+function animateSchedSwap(dir = 'in') {
+  const el = schedView === 'agenda' ? $('sched-agenda') : $('sched-cal-wrap');
+  if (!el) return;
+  el.classList.remove('sched-swap-in', 'sched-swap-left', 'sched-swap-right');
+  void el.offsetWidth;
+  el.classList.add('sched-swap-' + dir);
+}
+
+$('sched-today')?.addEventListener('click', () => {
+  schedCursor = startOfLocalDay(new Date());
+  schedMiniMonth = new Date(schedCursor.getFullYear(), schedCursor.getMonth(), 1);
+  schedSelectedUid = '';
+  schedSelectedGroupUids = [];
+  renderSchedule();
+  animateSchedSwap('in');
+  scrollSchedToNow();
+});
+$('sched-prev')?.addEventListener('click', () => {
+  schedCursor = addDays(schedCursor, schedView === 'day' ? -1 : -7);
+  schedMiniMonth = new Date(schedCursor.getFullYear(), schedCursor.getMonth(), 1);
+  renderSchedule();
+  animateSchedSwap('left');
+});
+$('sched-next')?.addEventListener('click', () => {
+  schedCursor = addDays(schedCursor, schedView === 'day' ? 1 : 7);
+  schedMiniMonth = new Date(schedCursor.getFullYear(), schedCursor.getMonth(), 1);
+  renderSchedule();
+  animateSchedSwap('right');
+});
+$('sched-mini-prev')?.addEventListener('click', () => {
+  schedMiniMonth = new Date(schedMiniMonth.getFullYear(), schedMiniMonth.getMonth() - 1, 1);
+  renderSchedule();
+});
+$('sched-mini-next')?.addEventListener('click', () => {
+  schedMiniMonth = new Date(schedMiniMonth.getFullYear(), schedMiniMonth.getMonth() + 1, 1);
+  renderSchedule();
+});
+function syncSchedZoomBtn() {
+  const btn = $('sched-zoom');
+  if (!btn) return;
+  const lvl = SCHED_ZOOM_LEVELS.find((z) => z.px === schedHourPx) || SCHED_ZOOM_LEVELS[1];
+  const ico = btn.querySelector('.ms');
+  if (ico) ico.textContent = lvl.icon;
+  btn.title = `时间轴密度：${lvl.label}（点击切换）`;
+}
+syncSchedZoomBtn();
+$('sched-zoom')?.addEventListener('click', () => {
+  const curIdx = SCHED_ZOOM_LEVELS.findIndex((z) => z.px === schedHourPx);
+  const next = SCHED_ZOOM_LEVELS[(curIdx + 1) % SCHED_ZOOM_LEVELS.length];
+  schedHourPx = next.px;
+  localStorage.setItem('jx-sched-zoom', String(schedHourPx));
+  syncSchedZoomBtn();
+  renderSchedule();
+  animateSchedSwap('in');
+  toast(`时间轴密度：${next.label}`);
+});
+$('sched-refresh')?.addEventListener('click', () => {
+  const b = $('sched-refresh');
+  if (b) { b.classList.remove('spinning'); void b.offsetWidth; b.classList.add('spinning'); setTimeout(() => b.classList.remove('spinning'), 560); }
+  if (HAS_HOST && !DEMO) post({ action: 'getSchedule' });
+  else { scheduleData = buildDemoSchedule(); renderSchedule(); animateSchedSwap('in'); toast('演示日程已刷新'); }
+});
+$('sched-filters')?.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.sched-fchip[data-cat]');
+  if (!btn) return;
+  const next = btn.dataset.cat || 'all';
+  if (next === schedFilter) return;
+  schedFilter = next;
+  $('sched-filters').querySelectorAll('.sched-fchip').forEach((x) => x.classList.toggle('active', x === btn));
+  renderSchedule();
+  animateSchedSwap('in');
+});
+$('sched-view-seg')?.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.seg[data-view]');
+  if (!btn) return;
+  const next = btn.dataset.view || 'week';
+  if (next === schedView) return;
+  schedView = next;
+  $('sched-view-seg').querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
+  syncSegThumb('sched-view-seg');
+  renderSchedule();
+  animateSchedSwap('in');
+  if (schedView !== 'agenda') requestAnimationFrame(() => scrollSchedToNow());
+});
+
+setInterval(() => {
+  if (activePage !== 'schedule' || hostHidden || document.hidden) return;
+  const line = $('sched-now-line');
+  if (!line) return;
+  const n = new Date();
+  line.style.top = ((n.getHours() + n.getMinutes() / 60) * schedHourPx).toFixed(1) + 'px';
+}, 30000);
+
 initExpressiveShapes();
 applyMaterialPalette();
 syncRailIndicator();
@@ -3512,7 +4527,7 @@ if (typeof ResizeObserver !== 'undefined') {
       if (ent.target.id) syncSegThumb(ent.target.id, true);
     }
   });
-  ['theme-seg', 'log-filters', 'mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => {
+  ['theme-seg', 'log-filters', 'sched-view-seg', 'mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => {
     const el = $(id);
     if (el) segRO.observe(el);
   });
@@ -3525,6 +4540,7 @@ if (typeof ResizeObserver !== 'undefined') {
 window.addEventListener('resize', () => {
   syncRailIndicator();
   if (activePage === 'log') syncSegThumb('log-filters', true);
+  if (activePage === 'schedule') syncSegThumb('sched-view-seg', true);
   if (activePage === 'theme') syncSegThumb('theme-seg', true);
   if (activePage === 'settings') ['mod-comfyui', 'mod-sleep', 'mod-tts', 'mod-backup'].forEach((id) => syncSegThumb(id, true));
   ambientEngine.resize();

@@ -829,16 +829,40 @@ internal static class ConfigStore
     public static string ConfigFilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
     public static AppConfig Current { get; private set; } = new();
     public static DetectReport LastReport { get; private set; } = new();
+    public static string LoadWarning { get; private set; } = "";
+    private static JsonObject _rawJson;
+
+    private static JsonObject MergeJsonObjects(JsonObject baseObj, JsonObject overlayObj)
+    {
+        var res = (baseObj?.DeepClone() as JsonObject) ?? new JsonObject();
+        if (overlayObj == null) return res;
+        foreach (var kv in overlayObj)
+        {
+            if (kv.Value is JsonObject subOverlay && res[kv.Key] is JsonObject subBase)
+            {
+                res[kv.Key] = MergeJsonObjects(subBase, subOverlay);
+            }
+            else
+            {
+                res[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+        return res;
+    }
 
     public static void LoadOrInitialize(bool persist)
     {
+        LoadWarning = "";
         if (File.Exists(ConfigFilePath))
         {
             try
             {
-                var loaded = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigFilePath, Encoding.UTF8), JsonOpts);
-                if (loaded != null)
+                var raw = File.ReadAllText(ConfigFilePath, Encoding.UTF8);
+                var rawObj = JsonNode.Parse(raw) as JsonObject;
+                var loaded = rawObj != null ? rawObj.Deserialize<AppConfig>(JsonOpts) : null;
+                if (loaded != null && rawObj != null)
                 {
+                    _rawJson = rawObj;
                     var (cfg, report) = AutoDetector.Detect(loaded, overwriteExisting: false);
                     Current = cfg;
                     LastReport = report;
@@ -846,8 +870,24 @@ internal static class ConfigStore
                 }
             }
             catch { }
+
+            try
+            {
+                var bakDir = Path.Combine(AppContext.BaseDirectory, "backups");
+                Directory.CreateDirectory(bakDir);
+                var bakPath = Path.Combine(bakDir, $"config-corrupt-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+                File.Copy(ConfigFilePath, bakPath, overwrite: true);
+            }
+            catch { }
+
+            LoadWarning = "检测到 config.json 格式损坏或无法解析，已保留原文件并备份至 backups/，当前仅临时按自动探测运行（未覆盖原文件）";
+            var (fallbackCfg, fallbackRep) = AutoDetector.Detect(new AppConfig(), overwriteExisting: true);
+            Current = fallbackCfg;
+            LastReport = fallbackRep;
+            return;
         }
 
+        _rawJson = null;
         var (detected, rep) = AutoDetector.Detect(new AppConfig(), overwriteExisting: true);
         Current = detected;
         LastReport = rep;
@@ -857,9 +897,13 @@ internal static class ConfigStore
     public static void Save(AppConfig cfg)
     {
         var clean = (cfg ?? new AppConfig()).Clone();
+        var overlay = JsonNode.Parse(JsonSerializer.Serialize(clean, JsonOpts)) as JsonObject ?? new JsonObject();
+        var merged = MergeJsonObjects(_rawJson, overlay);
         var tmp = ConfigFilePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(clean, JsonOpts) + Environment.NewLine, Encoding.UTF8);
+        File.WriteAllText(tmp, merged.ToJsonString(JsonOpts) + Environment.NewLine, Encoding.UTF8);
         File.Move(tmp, ConfigFilePath, overwrite: true);
+        _rawJson = merged;
+        LoadWarning = "";
         Current = clean;
         LastReport = AutoDetector.RefreshReport(clean);
     }

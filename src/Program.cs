@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -487,6 +488,318 @@ internal static class Probe
         o["memMB"] = Math.Round(GC.GetTotalMemory(false) / 1048576.0, 1);
         return o.ToJsonString();
     }
+
+    private static IEnumerable<string> ReadLinesSafe(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) yield break;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var sr = new StreamReader(fs, Encoding.UTF8);
+        string line;
+        while ((line = sr.ReadLine()) != null) yield return line;
+    }
+
+    public static string BuildSchedule()
+    {
+        var cfg = ConfigStore.Current;
+        var stateDir = cfg.StateDir;
+        var nowMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var minPastMs = nowMs - 30L * 86400_000L;
+        var maxFutureMs = nowMs + 60L * 86400_000L;
+        var ownerKey = string.IsNullOrWhiteSpace(cfg.OwnerQQ) ? "" : ("private:" + cfg.OwnerQQ.Trim());
+
+        var todosArr = new JsonArray();
+        var actArr = new JsonArray();
+        var sleepArr = new JsonArray();
+        JsonObject outfitObj = null;
+        bool hasActivityLog = false;
+        long sleepDebtMin = 0;
+
+        if (!string.IsNullOrEmpty(stateDir) && Directory.Exists(stateDir))
+        {
+            // 1. todos.json
+            try
+            {
+                if (ReadJson(Path.Combine(stateDir, "todos.json")) is JsonArray rawTodos)
+                {
+                    var todoList = new List<(long AtMs, JsonObject Obj)>();
+                    foreach (var item in rawTodos)
+                    {
+                        if (item is not JsonObject obj) continue;
+                        var text = (obj["text"]?.ToString() ?? "").Trim();
+                        var atMs = ToLong(obj["atMs"]);
+                        if (string.IsNullOrEmpty(text) || atMs <= 0) continue;
+                        if (atMs < minPastMs || atMs > maxFutureMs) continue;
+                        todoList.Add((atMs, new JsonObject
+                        {
+                            ["id"] = obj["id"]?.ToString() ?? "",
+                            ["text"] = text,
+                            ["atMs"] = atMs,
+                            ["done"] = obj["done"]?.GetValue<bool>() ?? false,
+                            ["fired"] = obj["fired"]?.GetValue<bool>() ?? false,
+                            ["wakeMe"] = obj["wakeMe"]?.GetValue<bool>() ?? false,
+                            ["createdAt"] = ToLong(obj["createdAt"]),
+                            ["doneAt"] = ToLong(obj["doneAt"]),
+                        }));
+                    }
+                    todoList.Sort((a, b) => a.AtMs.CompareTo(b.AtMs));
+                    if (todoList.Count > 250) todoList.RemoveRange(0, todoList.Count - 250);
+                    foreach (var t in todoList) todosArr.Add(t.Obj);
+                }
+            }
+            catch { }
+
+            // 2. activity-log.jsonl
+            var actList = new List<(long StartMs, JsonObject Obj)>();
+            var actLogPath = Path.Combine(stateDir, "activity-log.jsonl");
+            hasActivityLog = File.Exists(actLogPath);
+            if (hasActivityLog)
+            {
+                try
+                {
+                    foreach (var line in ReadLinesSafe(actLogPath))
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        try
+                        {
+                            if (JsonNode.Parse(line) is not JsonObject j) continue;
+                            var stMs = ToLong(j["startedAt"]);
+                            var edMs = ToLong(j["endedAt"]);
+                            var text = (j["text"]?.ToString() ?? "").Trim();
+                            if (stMs <= 0 || edMs < stMs || string.IsNullOrEmpty(text)) continue;
+                            if (edMs < minPastMs) continue;
+                            actList.Add((stMs, new JsonObject
+                            {
+                                ["kind"] = j["kind"]?.ToString() ?? "activity",
+                                ["text"] = text,
+                                ["progress"] = j["progress"]?.ToString() ?? "",
+                                ["reportToOwner"] = j["reportToOwner"]?.GetValue<bool>() ?? false,
+                                ["startedAt"] = stMs,
+                                ["endedAt"] = edMs,
+                                ["durationMin"] = ToLong(j["durationMin"]),
+                                ["reason"] = j["reason"]?.ToString() ?? "",
+                                ["source"] = j["source"]?.ToString() ?? "",
+                                ["relieved"] = ToLong(j["relieved"]),
+                                ["live"] = false,
+                            }));
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+
+            // 3. social-v2.json (live currentActivity + currentOutfit)
+            try
+            {
+                var sv2 = ReadJson(Path.Combine(stateDir, "social-v2.json"));
+                JsonNode conv = null;
+                if (sv2?["conversations"] is JsonObject convs)
+                {
+                    if (!string.IsNullOrEmpty(ownerKey)) conv = convs[ownerKey];
+                    if (conv == null)
+                    {
+                        foreach (var kv in convs)
+                        {
+                            if (kv.Key.StartsWith("private:", StringComparison.Ordinal)) { conv = kv.Value; break; }
+                        }
+                    }
+                }
+                if (conv != null)
+                {
+                    if (conv["currentActivity"] is JsonObject act)
+                    {
+                        var text = (act["text"]?.ToString() ?? "").Trim();
+                        var stMs = ToLong(act["startedAt"]);
+                        var expMs = ToLong(act["expiresAt"]);
+                        bool expired = expMs > 0 && nowMs >= expMs;
+                        if (!string.IsNullOrEmpty(text) && text != "闭眼休息" && stMs > 0 && !expired)
+                        {
+                            bool isTask = act["reportToOwner"]?.GetValue<bool>() ?? false;
+                            actList.Add((stMs, new JsonObject
+                            {
+                                ["kind"] = isTask ? "task" : "activity",
+                                ["text"] = text,
+                                ["progress"] = act["progress"]?.ToString() ?? "",
+                                ["reportToOwner"] = isTask,
+                                ["startedAt"] = stMs,
+                                ["endedAt"] = Math.Max(stMs + 60_000L, nowMs),
+                                ["durationMin"] = Math.Max(1L, (nowMs - stMs) / 60_000L),
+                                ["reason"] = "",
+                                ["source"] = act["source"]?.ToString() ?? "agent",
+                                ["relieved"] = 0L,
+                                ["live"] = true,
+                            }));
+                        }
+                    }
+                    if (conv["currentOutfit"] is JsonObject of)
+                    {
+                        var text = (of["text"]?.ToString() ?? "").Trim();
+                        var updMs = ToLong(of["updatedAt"]);
+                        var stale = of["stale"]?.GetValue<bool>() ?? false;
+                        if (!string.IsNullOrEmpty(text) && (updMs == 0 || nowMs - updMs < 36L * 3600_000L))
+                        {
+                            outfitObj = new JsonObject
+                            {
+                                ["text"] = text,
+                                ["updatedAt"] = updMs,
+                                ["stale"] = stale,
+                            };
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 4. rest.json (live lightRest / nap + sleepDebtMin)
+            try
+            {
+                if (ReadJson(Path.Combine(stateDir, "rest.json")) is JsonObject rest)
+                {
+                    sleepDebtMin = ToLong(rest["sleepDebtMin"]);
+                    var lrStart = ToLong(rest["lightRestStartedAt"]);
+                    var lrUntil = ToLong(rest["lightRestUntil"]);
+                    if (lrStart > 0 && lrUntil > nowMs)
+                    {
+                        actList.Add((lrStart, new JsonObject
+                        {
+                            ["kind"] = "light_rest",
+                            ["text"] = "闭眼休息",
+                            ["progress"] = "",
+                            ["reportToOwner"] = false,
+                            ["startedAt"] = lrStart,
+                            ["endedAt"] = lrUntil,
+                            ["durationMin"] = Math.Max(1L, (lrUntil - lrStart) / 60_000L),
+                            ["reason"] = "",
+                            ["source"] = "rest",
+                            ["relieved"] = 0L,
+                            ["live"] = true,
+                        }));
+                    }
+                    var napStart = ToLong(rest["napStartedAt"]);
+                    var napUntil = ToLong(rest["napUntil"]);
+                    if (napStart > 0 && napUntil > nowMs)
+                    {
+                        actList.Add((napStart, new JsonObject
+                        {
+                            ["kind"] = "nap",
+                            ["text"] = "小睡",
+                            ["progress"] = "",
+                            ["reportToOwner"] = false,
+                            ["startedAt"] = napStart,
+                            ["endedAt"] = napUntil,
+                            ["durationMin"] = Math.Max(1L, (napUntil - napStart) / 60_000L),
+                            ["reason"] = "",
+                            ["source"] = "rest",
+                            ["relieved"] = 0L,
+                            ["live"] = true,
+                        }));
+                    }
+                }
+            }
+            catch { }
+
+            if (actList.Count > 500) actList = actList.GetRange(actList.Count - 500, 500);
+            foreach (var a in actList) actArr.Add(a.Obj);
+
+            // 5. sleep-log.jsonl + night-rhythm.json
+            var sleepStarts = new List<long>();
+            try
+            {
+                var slPath = Path.Combine(stateDir, "sleep-log.jsonl");
+                var sleepList = new List<(long SortMs, JsonObject Obj)>();
+                foreach (var line in ReadLinesSafe(slPath))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    try
+                    {
+                        if (JsonNode.Parse(line) is not JsonObject j) continue;
+                        var bedAt = ToLong(j["bedAt"]);
+                        var wakeAt = ToLong(j["wakeAt"]);
+                        var rawKind = j["kind"]?.ToString() ?? "";
+                        if (bedAt > 0 && wakeAt > bedAt)
+                        {
+                            if (wakeAt < minPastMs) continue;
+                            sleepStarts.Add(bedAt);
+                            sleepList.Add((bedAt, new JsonObject
+                            {
+                                ["kind"] = "sleep",
+                                ["text"] = (j["text"]?.ToString() ?? "夜间睡眠").Trim(),
+                                ["startedAt"] = bedAt,
+                                ["endedAt"] = wakeAt,
+                                ["durationMin"] = Math.Max(1L, (wakeAt - bedAt) / 60_000L),
+                                ["planned"] = false,
+                                ["live"] = false,
+                            }));
+                        }
+                        else if ((rawKind == "stay-up" || rawKind == "stay-up-ask") && ToLong(j["to"]) > 0)
+                        {
+                            var toMs = ToLong(j["to"]);
+                            if (toMs < minPastMs) continue;
+                            var fromMs = ToLong(j["from"]);
+                            var msg = (j["reason"]?.ToString() ?? j["text"]?.ToString() ?? "推迟入睡").Trim();
+                            sleepList.Add((toMs, new JsonObject
+                            {
+                                ["kind"] = "stay_up",
+                                ["text"] = msg,
+                                ["startedAt"] = toMs,
+                                ["endedAt"] = toMs,
+                                ["fromMs"] = fromMs,
+                                ["toMs"] = toMs,
+                                ["durationMin"] = 0L,
+                                ["planned"] = false,
+                                ["live"] = false,
+                            }));
+                        }
+                    }
+                    catch { }
+                }
+
+                var nr = ReadJson(Path.Combine(stateDir, "night-rhythm.json"));
+                if (nr?["nightPlan"] is JsonObject plan)
+                {
+                    var pAt = ToLong(plan["atMs"]);
+                    var pWake = ToLong(plan["wakeAt"]);
+                    bool fired = plan["fired"]?.GetValue<bool>() ?? false;
+                    bool custom = plan["wakeAtCustom"]?.GetValue<bool>() ?? false;
+                    bool alreadyLogged = sleepStarts.Any(s => Math.Abs(s - pAt) < 10L * 60_000L);
+                    if (pAt > 0 && pWake > pAt && !alreadyLogged && (pWake >= nowMs - 86400_000L))
+                    {
+                        sleepList.Add((pAt, new JsonObject
+                        {
+                            ["kind"] = "sleep_plan",
+                            ["text"] = fired ? "夜间睡眠中" : "今晚预计睡眠",
+                            ["startedAt"] = pAt,
+                            ["endedAt"] = pWake,
+                            ["durationMin"] = Math.Max(1L, (pWake - pAt) / 60_000L),
+                            ["planned"] = !fired,
+                            ["live"] = fired,
+                            ["custom"] = custom,
+                        }));
+                    }
+                }
+
+                if (sleepList.Count > 250) sleepList = sleepList.GetRange(sleepList.Count - 250, 250);
+                foreach (var s in sleepList) sleepArr.Add(s.Obj);
+            }
+            catch { }
+        }
+
+        var root = new JsonObject
+        {
+            ["todos"] = todosArr,
+            ["activities"] = actArr,
+            ["sleeps"] = sleepArr,
+            ["outfit"] = outfitObj,
+            ["meta"] = new JsonObject
+            {
+                ["companionName"] = cfg.CompanionName,
+                ["nowMs"] = nowMs,
+                ["hasActivityLog"] = hasActivityLog,
+                ["sleepDebtMin"] = sleepDebtMin,
+            },
+        };
+        return root.ToJsonString();
+    }
 }
 
 internal static class Actions
@@ -793,6 +1106,53 @@ internal static class Actions
         return stopped ? "DSH 桌面端已关闭" : "DSH 本来就没开";
     }
 
+    public static string RestartDshWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        if (string.IsNullOrWhiteSpace(cfg.DshDesktopExe) || !File.Exists(cfg.DshDesktopExe))
+        {
+            report("未配置路径", 100);
+            return "未配置 DSH 桌面端路径，请在「环境」页设置 DeepSeek Harness.exe";
+        }
+        report("正在关闭 DSH 桌面端…", 20);
+        StopDsh();
+        var stopSw = Stopwatch.StartNew();
+        while (stopSw.ElapsedMilliseconds < 8000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Dsh, 350).GetAwaiter().GetResult()) break;
+            report($"等待 {cfg.Ports.Dsh} 端口释放…", Math.Min(45, 22 + (int)(stopSw.ElapsedMilliseconds / 350)));
+            Thread.Sleep(400);
+        }
+        Thread.Sleep(500);
+        report("正在重新拉起 DSH 桌面端…", 55);
+        try
+        {
+            Process.Start(BuildDshDesktopStartInfo(cfg));
+        }
+        catch (Exception ex)
+        {
+            Probe.ResetCache();
+            report("重启失败", 100);
+            return "启动 DSH 桌面端失败：" + ex.Message;
+        }
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 30000)
+        {
+            if (Probe.TcpAsync(cfg.Ports.Dsh, 400).GetAwaiter().GetResult())
+            {
+                Probe.ResetCache();
+                report("DSH 桌面端已重启", 100);
+                return "DSH 桌面端已重启并就绪";
+            }
+            var pct = Math.Min(92, 55 + (int)(sw.ElapsedMilliseconds * 37 / 30000));
+            report("正在拉起 DSH 桌面端…", pct);
+            Thread.Sleep(800);
+        }
+        Probe.ResetCache();
+        report("DSH 已重启", 100);
+        return "DSH 桌面端已重启，端口仍在初始化…";
+    }
+
     public static string StartBridgeWithProgress(Action<string, int> report)
     {
         EnableGuardianTaskOnly();
@@ -826,6 +1186,29 @@ internal static class Actions
         report("确保 QQ 在线…", 20);
         var qq = EnsureQQ();
         report("正在启动 SnowLuma…", 50);
+        var startMsg = RestartSnowluma();
+        report("等待 SnowLuma 就绪…", 75);
+        var waitMsg = WaitSnowlumaLogin(report);
+        Probe.ResetCache();
+        report("完成", 100);
+        return qq + "；" + startMsg + "；" + waitMsg;
+    }
+
+    public static string RestartSnowlumaWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        report("正在停止 SnowLuma…", 15);
+        KillByPort(cfg.Ports.Snowluma);
+        KillByPort(cfg.Ports.SnowlumaWeb);
+        var stopSw = Stopwatch.StartNew();
+        while (stopSw.ElapsedMilliseconds < 4000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Snowluma, 300).GetAwaiter().GetResult()) break;
+            Thread.Sleep(300);
+        }
+        report("确保 QQ 在线…", 30);
+        var qq = EnsureQQ();
+        report("正在重启 SnowLuma…", 55);
         var startMsg = RestartSnowluma();
         report("等待 SnowLuma 就绪…", 75);
         var waitMsg = WaitSnowlumaLogin(report);
@@ -1145,6 +1528,62 @@ internal static class Actions
         return "ComfyUI 已停止";
     }
 
+    public static string RestartComfyWithProgress(Action<string, int> report)
+    {
+        var cfg = ConfigStore.Current;
+        if (string.IsNullOrEmpty(cfg.OwnerKey)) return "请先在「环境」页配置管理员 QQ";
+        var waitBridge = Stopwatch.StartNew();
+        while (!Probe.TcpAsync(cfg.Ports.Bridge, 350).GetAwaiter().GetResult() && waitBridge.ElapsedMilliseconds < 10000)
+        {
+            Thread.Sleep(500);
+        }
+        report("正在停止 ComfyUI…", 15);
+        Comfy("stop");
+        var stopSw = Stopwatch.StartNew();
+        while (stopSw.ElapsedMilliseconds < 10000)
+        {
+            if (!Probe.TcpAsync(cfg.Ports.Comfyui, 350).GetAwaiter().GetResult()) break;
+            var pct = Math.Min(32, 15 + (int)(stopSw.ElapsedMilliseconds * 17 / 10000));
+            report("等待显存释放…", pct);
+            Thread.Sleep(450);
+        }
+        Thread.Sleep(600);
+        report("正在重新启动 ComfyUI…", 38);
+        var raw = Comfy("start");
+        string err = "";
+        bool ok = false;
+        try
+        {
+            var j = JsonNode.Parse(raw);
+            ok = j?["ok"]?.GetValue<bool>() ?? false;
+            err = j?["error"]?.ToString() ?? "";
+        }
+        catch { }
+        if (!ok)
+        {
+            Probe.ResetCache();
+            report("重启失败", 100);
+            return string.IsNullOrWhiteSpace(err) ? "ComfyUI 重启失败" : "ComfyUI 重启失败：" + err;
+        }
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 120000)
+        {
+            if (Probe.TcpAsync(cfg.Ports.Comfyui, 500).GetAwaiter().GetResult())
+            {
+                Probe.ResetCache();
+                report("ComfyUI 已重启就绪", 100);
+                return "ComfyUI 已重启并就绪";
+            }
+            var sec = Math.Max(1, (int)(sw.ElapsedMilliseconds / 1000));
+            var pct = Math.Min(94, 42 + (int)(sw.ElapsedMilliseconds * 52 / 90000));
+            report($"ComfyUI 重启中（已用 {sec} 秒）…", pct);
+            Thread.Sleep(1800);
+        }
+        Probe.ResetCache();
+        report("仍在后台加载模型", 100);
+        return "ComfyUI 仍在后台加载模型，请稍候留意状态";
+    }
+
     public static string BackupWithProgress(Action<string, int> report)
     {
         var script = ConfigStore.Current.BackupScript;
@@ -1292,20 +1731,33 @@ internal sealed class MainForm : Form
     private readonly string _uiDir;
     private int _statusInFlight;
 
+    private string _uiBackupNotice = "";
+    private bool _startupNoticesSent;
+
     public MainForm()
     {
         var appName = ConfigStore.Current.AppName;
         Text = DemoMode ? $"{appName} · 效果测试版（按钮无实际功能）" : appName;
+        var dpi = 1.0;
+        try
+        {
+            using var g = Graphics.FromHwnd(IntPtr.Zero);
+            if (g.DpiX >= 96f) dpi = g.DpiX / 96.0;
+        }
+        catch { }
         var wa = Screen.PrimaryScreen.WorkingArea;
-        Width = Math.Min(1320, Math.Max(1000, wa.Width - 120));
-        Height = Math.Min(860, Math.Max(680, wa.Height - 120));
+        int targetW = (int)Math.Round(1260 * dpi);
+        int targetH = (int)Math.Round(820 * dpi);
+        int margin = (int)Math.Round(64 * dpi);
+        Width = Math.Min(wa.Width - 24, Math.Min(targetW, Math.Max((int)Math.Round(1020 * dpi), wa.Width - margin)));
+        Height = Math.Min(wa.Height - 24, Math.Min(targetH, Math.Max((int)Math.Round(680 * dpi), wa.Height - margin)));
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(20, 18, 24);
         DoubleBuffered = true;
         _web.DefaultBackgroundColor = Color.FromArgb(20, 18, 24);
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
-        MinimumSize = new Size(980, 640);
+        MinimumSize = new Size(Math.Min(wa.Width - 40, (int)Math.Round(860 * dpi)), Math.Min(wa.Height - 40, (int)Math.Round(560 * dpi)));
         try
         {
             var exePath = Environment.ProcessPath;
@@ -1329,7 +1781,7 @@ internal sealed class MainForm : Form
 
         Load += (_, _) => { ApplyRoundRegion(); ApplyBorderColor(true); };
         _uiDir = Path.Combine(AppContext.BaseDirectory, DemoMode ? "ui-demo" : "ui");
-        ExtractUi(_uiDir);
+        _uiBackupNotice = ExtractUi(_uiDir);
         if (!DemoMode) BuildTray();
         InitAsync();
     }
@@ -1435,10 +1887,29 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
-    private static void ExtractUi(string dir)
+    private static string ExtractUi(string dir)
     {
         Directory.CreateDirectory(dir);
-        try { Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, DemoMode ? "cache-demo" : "cache")); } catch { }
+        var cacheDir = Path.Combine(AppContext.BaseDirectory, DemoMode ? "cache-demo" : "cache");
+        try { Directory.CreateDirectory(cacheDir); } catch { }
+        var manifestPath = Path.Combine(cacheDir, "ui-manifest.json");
+        var prevManifest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (File.Exists(manifestPath))
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(manifestPath, Encoding.UTF8));
+                if (parsed != null)
+                {
+                    foreach (var kv in parsed) prevManifest[kv.Key] = kv.Value;
+                }
+            }
+        }
+        catch { }
+
+        var nextManifest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var backedUp = new List<string>();
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         var asm = typeof(MainForm).Assembly;
         foreach (var name in new[] { "index.html", "md3.css", "app.js", "material-symbols-rounded.woff2" })
         {
@@ -1446,10 +1917,46 @@ internal sealed class MainForm : Form
                 .FirstOrDefault(n => n.EndsWith(".ui." + name, StringComparison.OrdinalIgnoreCase)
                                   || n.EndsWith("." + name, StringComparison.OrdinalIgnoreCase));
             if (res == null) continue;
-            using var s = asm.GetManifestResourceStream(res);
-            using var fs2 = File.Create(Path.Combine(dir, name));
-            s.CopyTo(fs2);
+            byte[] newBytes;
+            using (var s = asm.GetManifestResourceStream(res))
+            using (var ms = new MemoryStream())
+            {
+                s.CopyTo(ms);
+                newBytes = ms.ToArray();
+            }
+            var newHash = Convert.ToHexString(SHA256.HashData(newBytes));
+            nextManifest[name] = newHash;
+
+            var destPath = Path.Combine(dir, name);
+            if (File.Exists(destPath))
+            {
+                try
+                {
+                    var diskHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(destPath)));
+                    if (string.Equals(diskHash, newHash, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (prevManifest.TryGetValue(name, out var prevHash)
+                        && !string.Equals(diskHash, prevHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var bakDir = Path.Combine(AppContext.BaseDirectory, "backups", "ui-" + stamp);
+                        Directory.CreateDirectory(bakDir);
+                        File.Copy(destPath, Path.Combine(bakDir, name), overwrite: true);
+                        backedUp.Add(name);
+                    }
+                }
+                catch { }
+            }
+            File.WriteAllBytes(destPath, newBytes);
         }
+        try
+        {
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(nextManifest), Encoding.UTF8);
+        }
+        catch { }
+
+        return backedUp.Count > 0 && !DemoMode
+            ? $"检测到手改过界面文件（{string.Join("、", backedUp)}），已备份至 backups\\ui-{stamp}\\"
+            : "";
     }
 
     private async void InitAsync()
@@ -1472,6 +1979,7 @@ internal sealed class MainForm : Form
 
             if (!DemoMode)
             {
+                Updater.CleanupPreviousUpdate();
                 _timer.Tick += (_, _) => PushStatus();
                 _timer.Start();
                 _ = Task.Delay(1500).ContinueWith(_ =>
@@ -1480,6 +1988,14 @@ internal sealed class MainForm : Form
                     var prevErr = Updater.ConsumePreviousUpdateError();
                     if (!string.IsNullOrWhiteSpace(prevErr))
                         PostUiJson(new { type = "updateError", text = prevErr });
+                    if (!_startupNoticesSent)
+                    {
+                        _startupNoticesSent = true;
+                        if (!string.IsNullOrWhiteSpace(_uiBackupNotice))
+                            PostUiJson(new { type = "hostNotice", text = _uiBackupNotice });
+                        if (!string.IsNullOrWhiteSpace(ConfigStore.LoadWarning))
+                            PostUiJson(new { type = "hostNotice", text = ConfigStore.LoadWarning });
+                    }
                 });
                 _ = Task.Delay(5000).ContinueWith(_ => { if (!IsDisposed) CheckUpdateAsync(silent: true); });
             }
@@ -1801,6 +2317,7 @@ internal sealed class MainForm : Form
                 "max" => ToggleMaxSelf(),
                 "close" => CloseSelf(),
                 "jsError" => LogJsError(e.WebMessageAsJson),
+                "getSchedule" => "",
                 _ => "测试版：仅演示效果，未执行真实操作",
             };
             if (IsDisposed || _web.CoreWebView2 == null) return;
@@ -1826,11 +2343,14 @@ internal sealed class MainForm : Form
             "bridgeStop" => RunWithProgress(action, Actions.StopBridgeWithProgress),
             "dshStart" => RunWithProgress(action, Actions.StartDshWithProgress),
             "dshStop" => RunWithProgress(action, Actions.StopDshWithProgress),
+            "dshRestart" => RunWithProgress(action, Actions.RestartDshWithProgress),
             "slStart" => RunWithProgress(action, Actions.StartSnowlumaWithProgress),
             "slStop" => RunWithProgress(action, Actions.StopSnowlumaWithProgress),
+            "slRestart" => RunWithProgress(action, Actions.RestartSnowlumaWithProgress),
             "wake" => Actions.Wake(),
             "comfyStart" => RunWithProgress(action, Actions.ComfyStartWithProgress),
             "comfyStop" => RunWithProgress(action, Actions.ComfyStopWithProgress),
+            "comfyRestart" => RunWithProgress(action, Actions.RestartComfyWithProgress),
             "backup" => RunWithProgress(action, Actions.BackupWithProgress),
             "openDsh" => (msgNode?["target"]?.ToString() == "web")
                 ? Open($"http://127.0.0.1:{cfg.Ports.Dsh}", "已打开 DSH 网页控制台")
@@ -1857,6 +2377,7 @@ internal sealed class MainForm : Form
             "max" => ToggleMaxSelf(),
             "close" => CloseSelf(),
             "jsError" => LogJsError(e.WebMessageAsJson),
+            "getSchedule" => SendScheduleAsync(),
             _ => "未知操作",
         };
         if (IsDisposed || _web.CoreWebView2 == null) return;
@@ -1869,6 +2390,26 @@ internal sealed class MainForm : Form
     {
         PushConfig();
         return "";
+    }
+
+    private string SendScheduleAsync()
+    {
+        Task.Run(() =>
+        {
+            try
+            {
+                var json = Probe.BuildSchedule();
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        try { if (!IsDisposed) _web.CoreWebView2?.PostWebMessageAsJson("{\"type\":\"schedule\",\"data\":" + json + "}"); } catch { }
+                    }));
+                }
+            }
+            catch { }
+        });
+        return null;
     }
 
     private void PostUiJson(object payload)
@@ -1896,6 +2437,8 @@ internal sealed class MainForm : Form
                 {
                     type = "appVersion",
                     version = Updater.CurrentVersion,
+                    buildFlavor = Updater.BuildFlavor,
+                    isOfficial = Updater.IsOfficialBuild,
                     demo = DemoMode
                 }));
         }
@@ -1943,6 +2486,11 @@ internal sealed class MainForm : Form
 
     private string ApplyUpdateAsync()
     {
+        if (!Updater.IsOfficialBuild)
+        {
+            PostUiJson(new { type = "updateError", text = "当前为定制构建，已禁止在线覆盖；请参考仓库 AGENTS.md 使用 Git 合并上游源码后重新编译。" });
+            return null;
+        }
         Task.Run(async () =>
         {
             var (ok, msg, stagedPath) = await Updater.DownloadAndStageAsync((text, pct) =>
@@ -2233,6 +2781,28 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Any(a => a == "--schedule-test"))
+        {
+            ConfigStore.LoadOrInitialize(persist: false);
+            var raw = Probe.BuildSchedule();
+            var j = JsonNode.Parse(raw) as JsonObject;
+            var meta = j?["meta"] as JsonObject;
+            var summary = new JsonObject
+            {
+                ["ok"] = true,
+                ["todos"] = (j?["todos"] as JsonArray)?.Count ?? 0,
+                ["activities"] = (j?["activities"] as JsonArray)?.Count ?? 0,
+                ["sleeps"] = (j?["sleeps"] as JsonArray)?.Count ?? 0,
+                ["hasOutfit"] = j?["outfit"] != null,
+                ["hasActivityLog"] = meta?["hasActivityLog"]?.GetValue<bool>() ?? false,
+                ["sleepDebtMin"] = Probe.ToLong(meta?["sleepDebtMin"]),
+            };
+            try { Native.AttachConsole(-1); } catch { }
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            Console.WriteLine(summary.ToJsonString(ConfigStore.JsonOpts));
+            return 0;
+        }
+
         if (args.Any(a => a == "--check-update-test"))
         {
             var res = Updater.CheckLatestAsync().GetAwaiter().GetResult();
@@ -2287,10 +2857,6 @@ internal static class Program
             || exeName.Contains("demo", StringComparison.OrdinalIgnoreCase);
 
         try { Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); } catch { }
-        ConfigStore.LoadOrInitialize(persist: !MainForm.DemoMode);
-        if (!MainForm.DemoMode) Updater.CleanupPreviousUpdate();
-        Lifecycle("启动 pid=" + Environment.ProcessId + " demo=" + MainForm.DemoMode);
-
         var revealName = MainForm.DemoMode ? DemoRevealEventName : RevealEventName;
         var mutexName = MainForm.DemoMode ? "JingXingPanel-demo-single-instance-7B4D92A1" : "JingXingPanel-single-instance-7B4D92A1";
         try { _revealEvent = new EventWaitHandle(false, EventResetMode.AutoReset, revealName); } catch { }
@@ -2301,6 +2867,9 @@ internal static class Program
             Thread.Sleep(200);
             return 0;
         }
+
+        ConfigStore.LoadOrInitialize(persist: !MainForm.DemoMode);
+        Lifecycle("启动 pid=" + Environment.ProcessId + " demo=" + MainForm.DemoMode + " flavor=" + Updater.BuildFlavor);
 
         Application.ThreadException += (_, e) => Lifecycle("UI 异常: " + e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Lifecycle("未捕获异常: " + e.ExceptionObject);

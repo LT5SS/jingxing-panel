@@ -14,8 +14,10 @@ internal sealed class UpdateCheckResult
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("currentVersion")] public string CurrentVersion { get; set; } = "";
+    [JsonPropertyName("buildFlavor")] public string BuildFlavor { get; set; } = Updater.BuildFlavor;
     [JsonPropertyName("latestVersion")] public string LatestVersion { get; set; } = "";
     [JsonPropertyName("hasUpdate")] public bool HasUpdate { get; set; }
+    [JsonPropertyName("canApply")] public bool CanApply { get; set; }
     [JsonPropertyName("title")] public string Title { get; set; } = "";
     [JsonPropertyName("notes")] public string Notes { get; set; } = "";
     [JsonPropertyName("htmlUrl")] public string HtmlUrl { get; set; } = Updater.ReleasesUrl;
@@ -41,6 +43,8 @@ internal static class Updater
     private static int _downloading;
 
     public static string CurrentVersion { get; } = ReadCurrentVersion();
+    public static string BuildFlavor { get; } = ReadBuildFlavor();
+    public static bool IsOfficialBuild => string.Equals(BuildFlavor, "Official", StringComparison.OrdinalIgnoreCase);
 
     public static string LatestHtmlUrl
     {
@@ -56,9 +60,24 @@ internal static class Updater
     private static HttpClient CreateClient(TimeSpan timeout)
     {
         var c = new HttpClient { Timeout = timeout };
-        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", "1.5.1"));
+        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("JingXingPanel", CurrentVersion));
         c.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return c;
+    }
+
+    private static string ReadBuildFlavor()
+    {
+        try
+        {
+            var attrs = typeof(Updater).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>();
+            foreach (var a in attrs)
+            {
+                if (string.Equals(a.Key, "BuildFlavor", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(a.Value))
+                    return a.Value.Trim();
+            }
+        }
+        catch { }
+        return "Custom";
     }
 
     private static string ReadCurrentVersion()
@@ -168,6 +187,7 @@ internal static class Updater
         var res = new UpdateCheckResult
         {
             CurrentVersion = CurrentVersion,
+            BuildFlavor = BuildFlavor,
             HtmlUrl = ReleasesUrl
         };
         try
@@ -236,6 +256,7 @@ internal static class Updater
             res.AssetDigest = assetDigest;
             res.PublishedAt = pubAt;
             res.HasUpdate = IsNewer(latestVer, CurrentVersion) && !string.IsNullOrEmpty(dlUrl);
+            res.CanApply = res.HasUpdate && IsOfficialBuild;
 
             lock (LockObj) { _latest = res; }
             return res;
@@ -303,6 +324,7 @@ internal static class Updater
             res.AssetSize = 0;
             res.AssetDigest = "";
             res.HasUpdate = IsNewer(latestVer, CurrentVersion);
+            res.CanApply = res.HasUpdate && IsOfficialBuild;
 
             lock (LockObj) { _latest = res; }
             return res;
@@ -363,6 +385,8 @@ internal static class Updater
 
     public static async Task<(bool Ok, string Message, string StagedPath)> DownloadAndStageAsync(Action<string, int> report)
     {
+        if (!IsOfficialBuild)
+            return (false, "当前为定制构建，已禁止在线覆盖，请参考 AGENTS.md 通过 Git 合并上游源码后重新编译。", null);
         if (Interlocked.Exchange(ref _downloading, 1) != 0)
             return (false, "更新正在进行中", null);
 
@@ -603,9 +627,8 @@ for ($j = 0; $j -lt 40; $j++) {{
 
 if ($replaced) {{
   if (Test-Path -LiteralPath $meta) {{ Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue }}
-  if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}
   try {{ Unblock-File -LiteralPath $target -ErrorAction SilentlyContinue }} catch {{}}
-  Write-UpdateLog 'REPLACED OK, launching updated executable'
+  Write-UpdateLog 'REPLACED OK, launching updated executable (keeping .bak until new version initializes)'
   Start-Process -FilePath $target -WorkingDirectory $workDir
 }} else {{
   Write-UpdateLog ""REPLACED FAILED: $lastErr""

@@ -5,6 +5,7 @@
 /dist/
 /cache/
 /cache-demo/
+/backups/
 /ui/
 /ui-demo/
 /config.json
