@@ -9,10 +9,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>JingXingPanel</AssemblyName>
     <RootNamespace>JingXingPanel</RootNamespace>
-    <Version>1.6.0</Version>
-    <AssemblyVersion>1.6.0.0</AssemblyVersion>
-    <FileVersion>1.6.0.0</FileVersion>
+    <Version>1.7.0</Version>
+    <AssemblyVersion>1.7.0.0</AssemblyVersion>
+    <FileVersion>1.7.0.0</FileVersion>
     <JingXingBuildFlavor Condition="'$(JingXingBuildFlavor)' == ''">Custom</JingXingBuildFlavor>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>

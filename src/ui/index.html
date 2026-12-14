@@ -360,9 +360,9 @@
       <!-- ==================== 日程（日历时间轴） ==================== -->
       <section id="page-schedule" class="page">
         <div class="sched-shell">
-          <div class="card sched-toolbar">
+          <div class="sched-toolbar">
             <div class="sched-nav">
-              <button class="pill-btn small tonal" id="sched-today" title="回到今天">今天</button>
+              <button class="pill-btn sched-today-btn" id="sched-today" title="回到今天">今天</button>
               <div class="sched-step-grp">
                 <button class="icon-btn" id="sched-prev" title="上一周期" aria-label="上一周期"><span class="ms">chevron_left</span></button>
                 <button class="icon-btn" id="sched-next" title="下一周期" aria-label="下一周期"><span class="ms">chevron_right</span></button>
@@ -384,12 +384,13 @@
               </div>
             </div>
             <div class="sched-tools">
-              <div class="sched-filters" id="sched-filters" aria-label="日程分类筛选">
-                <button class="sched-fchip active" data-cat="all"><i class="sdot c-all"></i>全部</button>
-                <button class="sched-fchip" data-cat="todo"><i class="sdot c-todo"></i>待办</button>
-                <button class="sched-fchip" data-cat="activity"><i class="sdot c-act"></i>独处</button>
-                <button class="sched-fchip" data-cat="task"><i class="sdot c-task"></i>任务</button>
-                <button class="sched-fchip" data-cat="sleep"><i class="sdot c-sleep"></i>睡眠</button>
+              <div class="seg-group compact-seg sched-filters" id="sched-filters" aria-label="日程分类筛选">
+                <span class="seg-thumb" aria-hidden="true"></span>
+                <button class="seg sched-fchip active" data-cat="all"><i class="sdot c-all"></i>全部</button>
+                <button class="seg sched-fchip" data-cat="todo"><i class="sdot c-todo"></i>待办</button>
+                <button class="seg sched-fchip" data-cat="activity"><i class="sdot c-act"></i>独处</button>
+                <button class="seg sched-fchip" data-cat="task"><i class="sdot c-task"></i>任务</button>
+                <button class="seg sched-fchip" data-cat="sleep"><i class="sdot c-sleep"></i>睡眠</button>
               </div>
               <div class="seg-group compact-seg" id="sched-view-seg">
                 <span class="seg-thumb" aria-hidden="true"></span>
@@ -397,6 +398,11 @@
                 <button class="seg" data-view="day">日</button>
                 <button class="seg" data-view="agenda">列表</button>
               </div>
+              <button type="button" class="sched-follow-chip" id="sched-follow" title="开启歌词式自动跟随当前时间" aria-label="跟随当前时间" aria-pressed="false">
+                <span class="ms">my_location</span>
+                <span class="sched-follow-lbl">跟随时间</span>
+                <i class="sched-follow-dot" aria-hidden="true"></i>
+              </button>
               <button class="icon-btn" id="sched-zoom" title="切换时间轴密度（标准）" aria-label="切换时间轴密度"><span class="ms">unfold_more</span></button>
               <button class="icon-btn" id="sched-refresh" title="刷新日程数据" aria-label="刷新日程"><span class="ms">refresh</span></button>
             </div>
@@ -409,37 +415,79 @@
                 <div class="sched-grid-scroll" id="sched-grid-scroll">
                   <div class="sched-grid" id="sched-grid"></div>
                 </div>
+                <button type="button" class="sched-follow-back" id="sched-follow-back" aria-label="恢复自动跟随并回到当前时间">
+                  <i class="sched-fb-dot" aria-hidden="true"></i>
+                  <span>跟随已暂停 · 回到当前时间</span>
+                </button>
               </div>
               <div class="sched-agenda hidden" id="sched-agenda"></div>
             </article>
 
             <aside class="sched-aside">
-              <article class="card sched-mini-card">
+              <button type="button" class="sched-fab" id="sched-add-todo" title="新建待办或起床闹钟">
+                <span class="ms">add</span>
+                <span>新建待办</span>
+              </button>
+
+              <article class="card sched-mini-card is-collapsed" id="sched-mini-card">
                 <div class="sched-mini-head">
-                  <span class="sched-mini-title" id="sched-mini-title">—</span>
-                  <div class="sched-step-grp">
+                  <button type="button" class="sched-mini-toggle" id="sched-mini-toggle" aria-expanded="false" aria-controls="sched-mini-body" title="展开月历">
+                    <span class="sched-mini-toggle-l">
+                      <span class="ms sched-mini-cal-ico" aria-hidden="true">calendar_month</span>
+                      <span class="sched-mini-title" id="sched-mini-title">—</span>
+                    </span>
+                    <span class="sched-mini-toggle-r">
+                      <span class="sched-mini-hint" id="sched-mini-hint">展开</span>
+                      <span class="ms sched-mini-chev" aria-hidden="true">expand_more</span>
+                    </span>
+                  </button>
+                  <div class="sched-step-grp sched-mini-nav" id="sched-mini-nav">
                     <button class="icon-btn small" id="sched-mini-prev" title="上个月" aria-label="上个月"><span class="ms">chevron_left</span></button>
                     <button class="icon-btn small" id="sched-mini-next" title="下个月" aria-label="下个月"><span class="ms">chevron_right</span></button>
                   </div>
                 </div>
-                <div class="sched-mini-wd"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
-                <div class="sched-mini-grid" id="sched-mini-grid"></div>
+                <div class="sched-mini-body" id="sched-mini-body" aria-hidden="true">
+                  <div class="sched-mini-body-inner">
+                    <div class="sched-mini-wd"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+                    <div class="sched-mini-stage" id="sched-mini-stage">
+                      <span class="sched-mini-week-pill" id="sched-mini-week-pill" aria-hidden="true"></span>
+                      <span class="sched-mini-sel-pill" id="sched-mini-sel-pill" aria-hidden="true"></span>
+                      <div class="sched-mini-grid" id="sched-mini-grid"></div>
+                    </div>
+                  </div>
+                </div>
               </article>
 
-              <article class="card sched-detail-card" id="sched-detail">
-                <div class="card-head">
-                  <h2 id="sched-detail-head">当日概览</h2>
-                  <span class="card-meta" id="sched-detail-meta">—</span>
+              <article class="card sched-panel-card">
+                <div id="sched-overview-pane" class="sched-overview-pane">
+                  <div class="sched-glance-head">
+                    <h2 id="sched-glance-head">今日概览</h2>
+                    <span class="sched-glance-meta" id="sched-glance-meta">—</span>
+                  </div>
+                  <div class="sched-glance-bar" id="sched-glance-bar"></div>
+                  <div class="sched-up-hd">
+                    <h2>待办与闹钟</h2>
+                    <div class="sched-up-head-r">
+                      <span class="card-meta" id="sched-up-meta">0 项待办</span>
+                      <button class="icon-btn small" id="sched-up-add" title="新建待办" aria-label="新建待办"><span class="ms">add</span></button>
+                    </div>
+                  </div>
+                  <div class="sched-up-list" id="sched-up-list"></div>
                 </div>
-                <div class="sched-detail-body" id="sched-detail-body"></div>
-              </article>
 
-              <article class="card sched-upcoming-card">
-                <div class="card-head">
-                  <h2>待办与闹钟</h2>
-                  <span class="card-meta" id="sched-up-meta">0 项待办</span>
+                <div id="sched-detail" class="sched-detail-pane hidden">
+                  <div class="sched-det-hd">
+                    <div class="sched-det-head-l">
+                      <span class="sched-det-ico" id="sched-detail-ico"><span class="ms">event</span></span>
+                      <h2 id="sched-detail-head">日程详情</h2>
+                    </div>
+                    <div class="sched-det-head-r">
+                      <span class="sched-det-badge" id="sched-detail-meta">—</span>
+                      <button type="button" class="icon-btn small" id="sched-detail-close" title="返回待办与概览" aria-label="返回"><span class="ms">close</span></button>
+                    </div>
+                  </div>
+                  <div class="sched-detail-body" id="sched-detail-body"></div>
                 </div>
-                <div class="sched-up-list" id="sched-up-list"></div>
               </article>
             </aside>
           </div>
@@ -843,6 +891,86 @@
       <button class="pill-btn" id="stop-modal-cancel">取消</button>
       <button class="pill-btn tonal" id="stop-modal-keep">保留 DSH</button>
       <button class="pill-btn danger-tonal" id="stop-modal-close-dsh">一并关闭 DSH</button>
+    </div>
+  </div>
+</div>
+
+<div id="todo-modal-backdrop" class="jx-modal-backdrop" hidden aria-hidden="true">
+  <div class="jx-modal sched-modal" role="dialog" aria-modal="true" aria-labelledby="todo-modal-title">
+    <div class="jx-modal-head">
+      <span class="jx-modal-ico is-primary"><span class="ms" id="todo-modal-ico-ms">event_note</span></span>
+      <h3 id="todo-modal-title">新建待办</h3>
+    </div>
+    <div class="sched-form">
+      <label class="sched-field">
+        <span class="sched-field-lbl">提醒内容</span>
+        <input type="text" id="todo-inp-text" class="sched-input" maxlength="200" placeholder="例如：提醒喝水、晚饭后复盘日记…" autocomplete="off">
+      </label>
+      <div class="sched-form-row">
+        <div class="sched-field sched-pick-field">
+          <span class="sched-field-lbl">日期</span>
+          <button type="button" class="sched-input sched-pick-btn" id="todo-date-btn" aria-haspopup="dialog">
+            <span id="todo-date-txt">—</span><span class="ms">calendar_month</span>
+          </button>
+          <input type="hidden" id="todo-inp-date">
+          <div class="sched-pop sched-date-pop" id="todo-date-pop" hidden>
+            <div class="sched-pop-head">
+              <button type="button" class="icon-btn small" id="todo-date-prev" aria-label="上个月"><span class="ms">chevron_left</span></button>
+              <strong id="todo-date-month">—</strong>
+              <button type="button" class="icon-btn small" id="todo-date-next" aria-label="下个月"><span class="ms">chevron_right</span></button>
+            </div>
+            <div class="sched-pop-wd"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+            <div class="sched-pop-grid" id="todo-date-grid"></div>
+            <div class="sched-pop-foot"><button type="button" class="sched-qchip" id="todo-date-today">今天</button><button type="button" class="sched-qchip" id="todo-date-tomorrow">明天</button></div>
+          </div>
+        </div>
+        <div class="sched-field sched-pick-field">
+          <span class="sched-field-lbl">时间</span>
+          <button type="button" class="sched-input sched-pick-btn" id="todo-time-btn" aria-haspopup="dialog">
+            <span id="todo-time-txt">—</span><span class="ms">schedule</span>
+          </button>
+          <input type="hidden" id="todo-inp-time">
+          <div class="sched-pop sched-time-pop" id="todo-time-pop" hidden>
+            <div class="sched-time-cols">
+              <div class="sched-time-col"><small>时</small><div class="sched-time-list" id="todo-time-hours"></div></div>
+              <div class="sched-time-col"><small>分</small><div class="sched-time-list" id="todo-time-mins"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="sched-quick-chips" id="todo-quick-chips">
+        <button type="button" class="sched-qchip" data-preset="30m">+30分钟</button>
+        <button type="button" class="sched-qchip" data-preset="1h">+1小时</button>
+        <button type="button" class="sched-qchip" data-preset="tonight">今晚 21:00</button>
+        <button type="button" class="sched-qchip" data-preset="tomorrow">明早 08:30</button>
+      </div>
+      <div class="sched-toggle-row" id="todo-wakeme-row" role="switch" aria-checked="false" tabindex="0">
+        <div class="sched-toggle-txt">
+          <strong>起床闹钟</strong>
+          <small>开启后，睡眠或闭眼休息中到点也会直接唤醒</small>
+        </div>
+        <span class="md-switch" id="todo-inp-wakeme" aria-hidden="true"><i></i></span>
+      </div>
+      <div class="sched-form-err" id="todo-modal-err" hidden></div>
+    </div>
+    <div class="jx-modal-actions sched-modal-actions">
+      <button type="button" class="pill-btn danger-tonal" id="todo-modal-del" hidden><span class="ms">delete_outline</span>删除</button>
+      <button type="button" class="pill-btn" id="todo-modal-cancel">取消</button>
+      <button type="button" class="pill-btn primary" id="todo-modal-save">创建待办</button>
+    </div>
+  </div>
+</div>
+
+<div id="sched-del-backdrop" class="jx-modal-backdrop" hidden aria-hidden="true">
+  <div class="jx-modal" role="dialog" aria-modal="true" aria-labelledby="sched-del-title">
+    <div class="jx-modal-head">
+      <span class="jx-modal-ico"><span class="ms">delete_outline</span></span>
+      <h3 id="sched-del-title">确认移除日程？</h3>
+    </div>
+    <p class="jx-modal-desc" id="sched-del-desc">移除后无法自动恢复。</p>
+    <div class="jx-modal-actions">
+      <button type="button" class="pill-btn" id="sched-del-cancel">取消</button>
+      <button type="button" class="pill-btn danger-tonal" id="sched-del-confirm">确认删除</button>
     </div>
   </div>
 </div>

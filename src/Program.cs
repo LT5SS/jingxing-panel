@@ -489,7 +489,7 @@ internal static class Probe
         return o.ToJsonString();
     }
 
-    private static IEnumerable<string> ReadLinesSafe(string path)
+    public static IEnumerable<string> ReadLinesSafe(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) yield break;
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -580,6 +580,7 @@ internal static class Probe
                                 ["source"] = j["source"]?.ToString() ?? "",
                                 ["relieved"] = ToLong(j["relieved"]),
                                 ["live"] = false,
+                                ["deletable"] = true,
                             }));
                         }
                         catch { }
@@ -628,6 +629,7 @@ internal static class Probe
                                 ["source"] = act["source"]?.ToString() ?? "agent",
                                 ["relieved"] = 0L,
                                 ["live"] = true,
+                                ["deletable"] = false,
                             }));
                         }
                     }
@@ -729,6 +731,7 @@ internal static class Probe
                                 ["durationMin"] = Math.Max(1L, (wakeAt - bedAt) / 60_000L),
                                 ["planned"] = false,
                                 ["live"] = false,
+                                ["deletable"] = true,
                             }));
                         }
                         else if ((rawKind == "stay-up" || rawKind == "stay-up-ask") && ToLong(j["to"]) > 0)
@@ -748,6 +751,7 @@ internal static class Probe
                                 ["durationMin"] = 0L,
                                 ["planned"] = false,
                                 ["live"] = false,
+                                ["deletable"] = true,
                             }));
                         }
                     }
@@ -774,6 +778,7 @@ internal static class Probe
                             ["planned"] = !fired,
                             ["live"] = fired,
                             ["custom"] = custom,
+                            ["deletable"] = false,
                         }));
                     }
                 }
@@ -898,6 +903,367 @@ internal static class Actions
             return resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         }
         catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + ex.Message.Replace("\"", "") + "\"}"; }
+    }
+
+    private static readonly object _schedLock = new();
+
+    private static void WriteFileAtomic(string path, string content)
+    {
+        var tmp = path + ".jx.tmp";
+        var utf8NoBom = new UTF8Encoding(false);
+        try
+        {
+            File.WriteAllText(tmp, content, utf8NoBom);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            File.WriteAllText(path, content, utf8NoBom);
+        }
+    }
+
+    private static string Base36Tail(long value, int len)
+    {
+        const string chars = "0123456789abcdefghijklmnopqrstuvwxyz";
+        if (value <= 0) return new string('0', len);
+        var buf = new char[16];
+        int pos = buf.Length;
+        while (value > 0 && pos > 0)
+        {
+            buf[--pos] = chars[(int)(value % 36)];
+            value /= 36;
+        }
+        var s = new string(buf, pos, buf.Length - pos);
+        return s.Length <= len ? s : s[^len..];
+    }
+
+    private static string ResolveSchedStateDir(string overrideDir)
+    {
+        var d = !string.IsNullOrWhiteSpace(overrideDir) ? overrideDir.Trim() : ConfigStore.Current.StateDir;
+        if (string.IsNullOrWhiteSpace(d)) return "";
+        return d;
+    }
+
+    private static (bool Reached, bool Ok, string Id, string Error) TryBridgeTodo(string op, object payload)
+    {
+        if (!Probe.Tcp(ConfigStore.Current.Ports.Bridge, 250)) return (false, false, "", "");
+        var raw = PostBridge("/api/socialV2/todo", JsonSerializer.Serialize(payload));
+        if (string.IsNullOrWhiteSpace(raw) || !raw.TrimStart().StartsWith("{"))
+            return (false, false, "", "");
+        try
+        {
+            var j = JsonNode.Parse(raw);
+            var ok = j?["ok"]?.GetValue<bool>() ?? false;
+            var id = j?["id"]?.ToString() ?? "";
+            var err = j?["error"]?.ToString() ?? "";
+            return (true, ok, id, err);
+        }
+        catch
+        {
+            return (false, false, "", "");
+        }
+    }
+
+    private static JsonArray ReadTodosArray(string todoPath)
+    {
+        if (!File.Exists(todoPath)) return new JsonArray();
+        try
+        {
+            var node = JsonNode.Parse(File.ReadAllText(todoPath, Encoding.UTF8));
+            return node as JsonArray ?? new JsonArray();
+        }
+        catch
+        {
+            return new JsonArray();
+        }
+    }
+
+    private static void WriteTodosArray(string todoPath, JsonArray arr)
+    {
+        while (arr.Count > 200) arr.RemoveAt(0);
+        WriteFileAtomic(todoPath, arr.ToJsonString(ConfigStore.JsonOpts));
+    }
+
+    public static (bool Ok, string Message, string FocusUid) SchedAddTodo(JsonNode msg, string stateDirOverride = null, bool skipBridge = false)
+    {
+        var text = (msg?["text"]?.ToString() ?? "").Trim();
+        if (text.Length > 200) text = text[..200];
+        var atMs = Probe.ToLong(msg?["atMs"]);
+        var wakeMe = msg?["wakeMe"]?.GetValue<bool>() ?? false;
+        if (string.IsNullOrEmpty(text)) return (false, "请填写待办内容", "");
+        if (atMs <= 0) return (false, "请选择有效的日期与时间", "");
+
+        var stateDir = ResolveSchedStateDir(stateDirOverride);
+        if (string.IsNullOrEmpty(stateDir) || !Directory.Exists(stateDir))
+            return (false, "状态目录不存在，请先检查「环境」配置", "");
+
+        if (!skipBridge)
+        {
+            var (reached, ok, bid, err) = TryBridgeTodo("add", new { op = "add", text, atMs, wakeMe });
+            if (reached)
+            {
+                if (ok) return (true, wakeMe ? "已新建起床闹钟" : "已新建待办", string.IsNullOrEmpty(bid) ? "" : ("td-" + bid));
+                return (false, string.IsNullOrWhiteSpace(err) ? "桥接拒绝创建待办" : err, "");
+            }
+        }
+
+        lock (_schedLock)
+        {
+            var todoPath = Path.Combine(stateDir, "todos.json");
+            var arr = ReadTodosArray(todoPath);
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var id = "T" + Base36Tail(nowMs, 5);
+            arr.Add(new JsonObject
+            {
+                ["id"] = id,
+                ["text"] = text,
+                ["atMs"] = atMs,
+                ["done"] = false,
+                ["fired"] = false,
+                ["createdAt"] = nowMs,
+                ["wakeMe"] = wakeMe,
+            });
+            WriteTodosArray(todoPath, arr);
+            var suffix = skipBridge ? "" : "（桥接离线，启动后生效）";
+            return (true, (wakeMe ? "已新建起床闹钟" : "已新建待办") + suffix, "td-" + id);
+        }
+    }
+
+    public static (bool Ok, string Message, string FocusUid) SchedUpdateTodo(JsonNode msg, string stateDirOverride = null, bool skipBridge = false)
+    {
+        var id = (msg?["id"]?.ToString() ?? "").Trim();
+        var text = (msg?["text"]?.ToString() ?? "").Trim();
+        if (text.Length > 200) text = text[..200];
+        var atMs = Probe.ToLong(msg?["atMs"]);
+        var wakeMe = msg?["wakeMe"]?.GetValue<bool>() ?? false;
+        if (string.IsNullOrEmpty(id)) return (false, "缺少待办编号", "");
+        if (string.IsNullOrEmpty(text)) return (false, "请填写待办内容", "");
+        if (atMs <= 0) return (false, "请选择有效的日期与时间", "");
+
+        var stateDir = ResolveSchedStateDir(stateDirOverride);
+        if (string.IsNullOrEmpty(stateDir) || !Directory.Exists(stateDir))
+            return (false, "状态目录不存在", "");
+
+        if (!skipBridge)
+        {
+            var (reached, ok, _, err) = TryBridgeTodo("update", new { op = "update", id, text, atMs, wakeMe });
+            if (reached)
+            {
+                if (ok) return (true, "已更新待办", "td-" + id);
+                if (!string.IsNullOrEmpty(err) && err.Contains("不记录", StringComparison.Ordinal))
+                    return (false, err, "");
+            }
+        }
+
+        lock (_schedLock)
+        {
+            var todoPath = Path.Combine(stateDir, "todos.json");
+            var arr = ReadTodosArray(todoPath);
+            JsonObject target = null;
+            foreach (var node in arr)
+            {
+                if (node is JsonObject obj && string.Equals(obj["id"]?.ToString(), id, StringComparison.Ordinal))
+                {
+                    target = obj;
+                    break;
+                }
+            }
+            if (target == null) return (false, "未找到要修改的待办", "");
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            target["text"] = text;
+            target["wakeMe"] = wakeMe;
+            target["atMs"] = atMs;
+            if (atMs > nowMs) target["fired"] = false;
+            WriteTodosArray(todoPath, arr);
+            return (true, "已更新待办", "td-" + id);
+        }
+    }
+
+    public static (bool Ok, string Message, string FocusUid) SchedToggleTodo(JsonNode msg, string stateDirOverride = null, bool skipBridge = false)
+    {
+        var id = (msg?["id"]?.ToString() ?? "").Trim();
+        var done = msg?["done"]?.GetValue<bool>() ?? true;
+        if (string.IsNullOrEmpty(id)) return (false, "缺少待办编号", "");
+
+        var stateDir = ResolveSchedStateDir(stateDirOverride);
+        if (string.IsNullOrEmpty(stateDir) || !Directory.Exists(stateDir))
+            return (false, "状态目录不存在", "");
+
+        if (done && !skipBridge)
+        {
+            var (reached, ok, _, _) = TryBridgeTodo("done", new { op = "done", id });
+            if (reached && ok) return (true, "已标为完成", "td-" + id);
+        }
+
+        lock (_schedLock)
+        {
+            var todoPath = Path.Combine(stateDir, "todos.json");
+            var arr = ReadTodosArray(todoPath);
+            JsonObject target = null;
+            foreach (var node in arr)
+            {
+                if (node is JsonObject obj && string.Equals(obj["id"]?.ToString(), id, StringComparison.Ordinal))
+                {
+                    target = obj;
+                    break;
+                }
+            }
+            if (target == null) return (false, "未找到该待办", "");
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            target["done"] = done;
+            if (done)
+            {
+                target["doneAt"] = nowMs;
+            }
+            else
+            {
+                target.Remove("doneAt");
+                var atMs = Probe.ToLong(target["atMs"]);
+                target["fired"] = atMs <= nowMs;
+            }
+            WriteTodosArray(todoPath, arr);
+            return (true, done ? "已标为完成" : "已恢复为未完成", "td-" + id);
+        }
+    }
+
+    public static (bool Ok, string Message, string FocusUid) SchedDeleteTodo(JsonNode msg, string stateDirOverride = null)
+    {
+        var id = (msg?["id"]?.ToString() ?? "").Trim();
+        var fallbackAtMs = Probe.ToLong(msg?["atMs"]);
+        var fallbackText = (msg?["text"]?.ToString() ?? "").Trim();
+        if (string.IsNullOrEmpty(id) && fallbackAtMs <= 0)
+            return (false, "缺少待办标识", "");
+
+        var stateDir = ResolveSchedStateDir(stateDirOverride);
+        if (string.IsNullOrEmpty(stateDir) || !Directory.Exists(stateDir))
+            return (false, "状态目录不存在", "");
+
+        lock (_schedLock)
+        {
+            var todoPath = Path.Combine(stateDir, "todos.json");
+            var arr = ReadTodosArray(todoPath);
+            int idx = -1;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is not JsonObject obj) continue;
+                if (!string.IsNullOrEmpty(id))
+                {
+                    if (string.Equals(obj["id"]?.ToString(), id, StringComparison.Ordinal)) { idx = i; break; }
+                }
+                else
+                {
+                    var objAt = Probe.ToLong(obj["atMs"]);
+                    var objTxt = (obj["text"]?.ToString() ?? "").Trim();
+                    if (objAt == fallbackAtMs && (string.IsNullOrEmpty(fallbackText) || objTxt == fallbackText))
+                    {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (idx < 0) return (false, "未找到该待办（可能已被删除）", "");
+            arr.RemoveAt(idx);
+            WriteTodosArray(todoPath, arr);
+            return (true, "已删除待办", "");
+        }
+    }
+
+    public static (bool Ok, string Message, string FocusUid) SchedDeleteHistory(JsonNode msg, string stateDirOverride = null)
+    {
+        var source = (msg?["source"]?.ToString() ?? "").Trim();
+        if (source != "activity" && source != "sleep")
+            return (false, "不支持删除该类型的日程记录", "");
+
+        var itemsArr = msg?["items"] as JsonArray;
+        if (itemsArr == null || itemsArr.Count == 0)
+            return (false, "未指定要移除的历史记录", "");
+
+        var stateDir = ResolveSchedStateDir(stateDirOverride);
+        if (string.IsNullOrEmpty(stateDir) || !Directory.Exists(stateDir))
+            return (false, "状态目录不存在", "");
+
+        var targets = new List<(string Kind, long StartedAt, long EndedAt, long FromMs, long ToMs, string Text)>();
+        foreach (var node in itemsArr)
+        {
+            if (node is not JsonObject o) continue;
+            targets.Add((
+                (o["kind"]?.ToString() ?? "").Trim(),
+                Probe.ToLong(o["startedAt"]),
+                Probe.ToLong(o["endedAt"]),
+                Probe.ToLong(o["fromMs"]),
+                Probe.ToLong(o["toMs"]),
+                (o["text"]?.ToString() ?? "").Trim()
+            ));
+        }
+        if (targets.Count == 0) return (false, "未指定有效的历史记录", "");
+
+        lock (_schedLock)
+        {
+            var fileName = source == "activity" ? "activity-log.jsonl" : "sleep-log.jsonl";
+            var logPath = Path.Combine(stateDir, fileName);
+            if (!File.Exists(logPath)) return (false, "找不到历史日志文件", "");
+
+            var kept = new List<string>();
+            int removed = 0;
+            foreach (var rawLine in Probe.ReadLinesSafe(logPath))
+            {
+                if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                bool matched = false;
+                if (targets.Count > 0)
+                {
+                    try
+                    {
+                        if (JsonNode.Parse(rawLine) is JsonObject j)
+                        {
+                            if (source == "activity")
+                            {
+                                var kind = (j["kind"]?.ToString() ?? "activity").Trim();
+                                var st = Probe.ToLong(j["startedAt"]);
+                                var ed = Probe.ToLong(j["endedAt"]);
+                                var txt = (j["text"]?.ToString() ?? "").Trim();
+                                int hit = targets.FindIndex(t =>
+                                    t.StartedAt == st && t.EndedAt == ed
+                                    && (string.IsNullOrEmpty(t.Kind) || t.Kind == kind)
+                                    && (string.IsNullOrEmpty(t.Text) || t.Text == txt));
+                                if (hit >= 0) { targets.RemoveAt(hit); matched = true; }
+                            }
+                            else
+                            {
+                                var bedAt = Probe.ToLong(j["bedAt"]);
+                                var wakeAt = Probe.ToLong(j["wakeAt"]);
+                                var rawKind = (j["kind"]?.ToString() ?? "").Trim();
+                                var toMs = Probe.ToLong(j["to"]);
+                                var fromMs = Probe.ToLong(j["from"]);
+                                int hit = -1;
+                                if (bedAt > 0 && wakeAt > bedAt)
+                                {
+                                    hit = targets.FindIndex(t =>
+                                        (string.IsNullOrEmpty(t.Kind) || t.Kind == "sleep")
+                                        && t.StartedAt == bedAt && t.EndedAt == wakeAt);
+                                }
+                                else if ((rawKind == "stay-up" || rawKind == "stay-up-ask") && toMs > 0)
+                                {
+                                    hit = targets.FindIndex(t =>
+                                        t.Kind == "stay_up"
+                                        && (t.ToMs > 0 ? t.ToMs : t.StartedAt) == toMs
+                                        && (t.FromMs <= 0 || t.FromMs == fromMs));
+                                }
+                                if (hit >= 0) { targets.RemoveAt(hit); matched = true; }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (matched) removed++;
+                else kept.Add(rawLine);
+            }
+
+            if (removed == 0) return (false, "未找到对应的历史记录（可能已被移除）", "");
+            var body = kept.Count > 0 ? string.Join("\n", kept) + "\n" : "";
+            WriteFileAtomic(logPath, body);
+            return (true, removed > 1 ? $"已移除 {removed} 条历史记录" : "已从日程移除该记录", "");
+        }
     }
 
     private static string SafeTaskName(string raw)
@@ -2318,6 +2684,7 @@ internal sealed class MainForm : Form
                 "close" => CloseSelf(),
                 "jsError" => LogJsError(e.WebMessageAsJson),
                 "getSchedule" => "",
+                "schedAddTodo" or "schedUpdateTodo" or "schedToggleTodo" or "schedDeleteTodo" or "schedDeleteHistory" => "",
                 _ => "测试版：仅演示效果，未执行真实操作",
             };
             if (IsDisposed || _web.CoreWebView2 == null) return;
@@ -2378,6 +2745,11 @@ internal sealed class MainForm : Form
             "close" => CloseSelf(),
             "jsError" => LogJsError(e.WebMessageAsJson),
             "getSchedule" => SendScheduleAsync(),
+            "schedAddTodo" => RunSchedMutation(action, () => Actions.SchedAddTodo(msgNode)),
+            "schedUpdateTodo" => RunSchedMutation(action, () => Actions.SchedUpdateTodo(msgNode)),
+            "schedToggleTodo" => RunSchedMutation(action, () => Actions.SchedToggleTodo(msgNode)),
+            "schedDeleteTodo" => RunSchedMutation(action, () => Actions.SchedDeleteTodo(msgNode)),
+            "schedDeleteHistory" => RunSchedMutation(action, () => Actions.SchedDeleteHistory(msgNode)),
             _ => "未知操作",
         };
         if (IsDisposed || _web.CoreWebView2 == null) return;
@@ -2404,6 +2776,47 @@ internal sealed class MainForm : Form
                     BeginInvoke(new Action(() =>
                     {
                         try { if (!IsDisposed) _web.CoreWebView2?.PostWebMessageAsJson("{\"type\":\"schedule\",\"data\":" + json + "}"); } catch { }
+                    }));
+                }
+            }
+            catch { }
+        });
+        return null;
+    }
+
+    private string RunSchedMutation(string action, Func<(bool Ok, string Message, string FocusUid)> work)
+    {
+        Task.Run(() =>
+        {
+            (bool Ok, string Message, string FocusUid) res;
+            try { res = work(); }
+            catch (Exception ex) { res = (false, "操作失败：" + ex.Message, ""); }
+            string schedJson = null;
+            if (res.Ok)
+            {
+                try { schedJson = Probe.BuildSchedule(); } catch { }
+            }
+            try
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        try
+                        {
+                            if (IsDisposed || _web.CoreWebView2 == null) return;
+                            if (!string.IsNullOrEmpty(schedJson))
+                                _web.CoreWebView2.PostWebMessageAsJson("{\"type\":\"schedule\",\"data\":" + schedJson + "}");
+                            _web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new
+                            {
+                                type = "schedResult",
+                                ok = res.Ok,
+                                action,
+                                message = res.Message,
+                                focusUid = res.FocusUid,
+                            }));
+                        }
+                        catch { }
                     }));
                 }
             }
@@ -2801,6 +3214,104 @@ internal static class Program
             try { Console.OutputEncoding = Encoding.UTF8; } catch { }
             Console.WriteLine(summary.ToJsonString(ConfigStore.JsonOpts));
             return 0;
+        }
+
+        if (args.Any(a => a == "--schedule-crud-self-test"))
+        {
+            var tmpDir = Path.Combine(Path.GetTempPath(), "jx-sched-test-" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                static void Assert(bool cond, string why) { if (!cond) throw new Exception("Assertion failed: " + why); }
+                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var futureAt = nowMs + 3_600_000L;
+                var pastAt = nowMs - 3_600_000L;
+
+                // 1. Add todo offline (skipBridge)
+                var addRes = Actions.SchedAddTodo(new JsonObject { ["text"] = "喝温水提醒", ["atMs"] = futureAt, ["wakeMe"] = false }, tmpDir, skipBridge: true);
+                Assert(addRes.Ok && addRes.FocusUid.StartsWith("td-T"), "add todo ok & focusUid");
+                var id1 = addRes.FocusUid[3..];
+
+                // Add past todo via direct array so we can test fired restoration semantics
+                var todosPath = Path.Combine(tmpDir, "todos.json");
+                var arr0 = JsonNode.Parse(File.ReadAllText(todosPath))!.AsArray();
+                arr0.Add(new JsonObject { ["id"] = "Tpast1", ["text"] = "过去已完成", ["atMs"] = pastAt, ["done"] = true, ["fired"] = true, ["wakeMe"] = false });
+                File.WriteAllText(todosPath, arr0.ToJsonString(ConfigStore.JsonOpts));
+
+                // 2. Toggle done -> undone (future todo resets fired=false; past todo keeps fired=true)
+                var td1 = Actions.SchedToggleTodo(new JsonObject { ["id"] = id1, ["done"] = true }, tmpDir, skipBridge: true);
+                Assert(td1.Ok, "toggle done");
+                var td1Undo = Actions.SchedToggleTodo(new JsonObject { ["id"] = id1, ["done"] = false }, tmpDir, skipBridge: true);
+                Assert(td1Undo.Ok, "toggle undone future");
+                var tpUndo = Actions.SchedToggleTodo(new JsonObject { ["id"] = "Tpast1", ["done"] = false }, tmpDir, skipBridge: true);
+                Assert(tpUndo.Ok, "toggle undone past");
+
+                // Simulate fired=true before rescheduling to further future
+                var arr1 = JsonNode.Parse(File.ReadAllText(todosPath))!.AsArray();
+                var fObj = arr1.OfType<JsonObject>().First(o => o["id"]?.ToString() == id1);
+                Assert(!(fObj["done"]?.GetValue<bool>() ?? true) && !(fObj["fired"]?.GetValue<bool>() ?? true), "future undone resets fired=false");
+                var pObj = arr1.OfType<JsonObject>().First(o => o["id"]?.ToString() == "Tpast1");
+                Assert(!(pObj["done"]?.GetValue<bool>() ?? true) && (pObj["fired"]?.GetValue<bool>() ?? false), "past undone keeps fired=true");
+                fObj["fired"] = true;
+                File.WriteAllText(todosPath, arr1.ToJsonString(ConfigStore.JsonOpts));
+
+                // 3. Update todo resets fired=false on future reschedule
+                var upd = Actions.SchedUpdateTodo(new JsonObject { ["id"] = id1, ["text"] = "起床准备", ["atMs"] = futureAt + 1_800_000L, ["wakeMe"] = true }, tmpDir, skipBridge: true);
+                Assert(upd.Ok, "update todo");
+                var arr2 = JsonNode.Parse(File.ReadAllText(todosPath))!.AsArray();
+                var uObj = arr2.OfType<JsonObject>().First(o => o["id"]?.ToString() == id1);
+                Assert(uObj["text"]?.ToString() == "起床准备" && (uObj["wakeMe"]?.GetValue<bool>() ?? false) && !(uObj["fired"]?.GetValue<bool>() ?? true), "update fields & fired reset");
+
+                // 4. Delete todo
+                var del1 = Actions.SchedDeleteTodo(new JsonObject { ["id"] = id1 }, tmpDir);
+                Assert(del1.Ok, "delete todo");
+                var arr3 = JsonNode.Parse(File.ReadAllText(todosPath))!.AsArray();
+                Assert(arr3.Count == 1 && arr3[0]?["id"]?.ToString() == "Tpast1", "only Tpast1 remains");
+
+                // 5. History delete (activity-log.jsonl & sleep-log.jsonl incl stay-up)
+                var actPath = Path.Combine(tmpDir, "activity-log.jsonl");
+                File.WriteAllText(actPath,
+                    "{\"kind\":\"activity\",\"text\":\"在逛街\",\"startedAt\":1000,\"endedAt\":2000}\n" +
+                    "{\"kind\":\"task\",\"text\":\"整理图库\",\"startedAt\":3000,\"endedAt\":4000}\n" +
+                    "{\"kind\":\"task\",\"text\":\"整理图库\",\"startedAt\":3000,\"endedAt\":4000}\n");
+                var delAct = Actions.SchedDeleteHistory(new JsonObject
+                {
+                    ["source"] = "activity",
+                    ["items"] = new JsonArray { new JsonObject { ["kind"] = "task", ["startedAt"] = 3000, ["endedAt"] = 4000, ["text"] = "整理图库" } }
+                }, tmpDir);
+                Assert(delAct.Ok, "delete single activity step");
+                var actLeft = Probe.ReadLinesSafe(actPath).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+                Assert(actLeft.Count == 2, "1-for-1 duplicate removal leaves 2 lines");
+
+                var slPath = Path.Combine(tmpDir, "sleep-log.jsonl");
+                File.WriteAllText(slPath,
+                    "{\"bedAt\":5000,\"wakeAt\":9000,\"text\":\"夜间睡眠\"}\n" +
+                    "{\"kind\":\"stay-up\",\"from\":9500,\"to\":10500,\"reason\":\"多聊会儿\"}\n");
+                var delSleep = Actions.SchedDeleteHistory(new JsonObject
+                {
+                    ["source"] = "sleep",
+                    ["items"] = new JsonArray { new JsonObject { ["kind"] = "stay_up", ["fromMs"] = 9500, ["toMs"] = 10500 } }
+                }, tmpDir);
+                Assert(delSleep.Ok, "delete stay-up log");
+                var slLeft = Probe.ReadLinesSafe(slPath).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+                Assert(slLeft.Count == 1 && slLeft[0].Contains("5000"), "sleep entry preserved after stay-up deletion");
+
+                try { Native.AttachConsole(-1); } catch { }
+                try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+                Console.WriteLine("{\"ok\":true,\"todosChecked\":4,\"historyChecked\":2}");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                try { Native.AttachConsole(-1); } catch { }
+                try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+                return 1;
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
         }
 
         if (args.Any(a => a == "--check-update-test"))
